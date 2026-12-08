@@ -1,0 +1,103 @@
+@import "tailwindcss";
+
+:root {
+  --ios-bg: #F2F2F7;
+  --ios-card: #FFFFFF;
+  --ios-secondary-bg: #E5E5EA;
+  --ios-tertiary-bg: #F9F9FB;
+  --ios-glass: rgba(255, 255, 255, 0.78);
+  --ios-separator: rgba(60, 60, 67, 0.12);
+  --ios-label: #1C1C1E;
+  --ios-secondary-label: #8E8E93;
+  --ios-tertiary-label: #AEAEB2;
+  --ios-blue: #007AFF;
+  --ios-green: #34C759;
+  --ios-orange: #FF9500;
+  --ios-red: #FF3B30;
+  --ios-indigo: #5856D6;
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background-color: var(--ios-bg);
+  color: var(--ios-label);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.ios-glass {
+  background-color: var(--ios-glass);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+}
+
+.ios-card {
+  background-color: var(--ios-card);
+  border-radius: 16px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04), 0 4px 16px rgba(0, 0, 0, 0.02);
+  border: 1px solid rgba(60, 60, 67, 0.07);
+}
+
+.ios-press {
+  transition: transform 0.14s cubic-bezier(0.25, 0.1, 0.25, 1), background-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.ios-press:active {
+  transform: scale(0.975);
+}
+
+/* Custom subtle iOS-like scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(60, 60, 67, 0.18);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(60, 60, 67, 0.32);
+}
+
+/* Thermal receipt printing rules */
+@media print {
+  body * {
+    visibility: hidden !important;
+  }
+
+  .print-receipt-area,
+  .print-receipt-area * {
+    visibility: visible !important;
+  }
+
+  .print-receipt-area {
+    position: fixed !important;
+    left: 0 !important;
+    top: 0 !important;
+    width: 80mm !important;
+    margin: 0 !important;
+    padding: 8mm 4mm !important;
+    box-shadow: none !important;
+    border: none !important;
+    background: #ffffff !important;
+  }
+}
