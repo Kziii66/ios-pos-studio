@@ -130,8 +130,8 @@ function loadInitialState(): PersistedState {
 interface AppContextValue extends PersistedState {
   activeTab: NavTab;
   setActiveTab: (tab: NavTab) => void;
-  inventorySubTab: 'catalog' | 'gallery' | 'alerts' | 'stocktake' | 'transfer';
-  setInventorySubTab: (tab: 'catalog' | 'gallery' | 'alerts' | 'stocktake' | 'transfer') => void;
+  inventorySubTab: 'catalog' | 'gallery' | 'movement' | 'alerts' | 'stocktake' | 'transfer';
+  setInventorySubTab: (tab: 'catalog' | 'gallery' | 'movement' | 'alerts' | 'stocktake' | 'transfer') => void;
   masterSubTab: 'suppliers' | 'customers' | 'delivery_order';
   setMasterSubTab: (tab: 'suppliers' | 'customers' | 'delivery_order') => void;
   quickActionSignal: { id: QuickAppId; ts: number } | null;
@@ -171,7 +171,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [state, setState] = useState<PersistedState>(loadInitialState);
   const [activeTab, setActiveTab] = useState<NavTab>('purchase');
   const [inventorySubTab, setInventorySubTab] = useState<
-    'catalog' | 'gallery' | 'alerts' | 'stocktake' | 'transfer'
+    'catalog' | 'gallery' | 'movement' | 'alerts' | 'stocktake' | 'transfer'
   >('catalog');
   const [masterSubTab, setMasterSubTab] = useState<
     'suppliers' | 'customers' | 'delivery_order'

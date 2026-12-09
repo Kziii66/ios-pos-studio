@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Pencil, Search } from 'lucide-react';
+import { Download, Pencil, Search } from 'lucide-react';
 import { useApp } from '../store/AppContext';
 import type {
   BillLineItem,
@@ -9,9 +9,11 @@ import type {
 } from '../types';
 import { DualGridBilling } from '../components/DualGridBilling';
 import { IosModal } from '../components/IosModal';
+import { WholesaleReportsView } from '../components/WholesaleReportsView';
+import { exportRowsToXlsx } from '../utils/reportHelper';
 import { parsePackSize } from '../utils/xlsxHelper';
 
-type WholesaleView = 'workbench' | 'list' | 'history_price';
+type WholesaleView = 'workbench' | 'docs' | 'customers' | 'history_price';
 
 const DOC_TYPE_META: Record<SalesDocType, { title: string; prefix: string }> = {
   outbound: { title: '批发销售单', prefix: 'PFXS' },
@@ -36,6 +38,7 @@ export const WholesalePage: React.FC = () => {
     saveSalesDoc,
     updateSalesStatus,
     updateCustomer,
+    showToast,
   } = useApp();
 
   const [view, setView] = useState<WholesaleView>('workbench');
@@ -245,7 +248,8 @@ export const WholesalePage: React.FC = () => {
         <div className="flex items-center rounded-[12px] bg-[#E5E5EA]/85 p-1">
           {[
             { id: 'workbench' as const, label: '批发开单工作台' },
-            { id: 'list' as const, label: `销售单据 (${salesDocs.length})` },
+            { id: 'docs' as const, label: `单据与明细查询 (${salesDocs.length})` },
+            { id: 'customers' as const, label: '客户销售分析' },
             { id: 'history_price' as const, label: '历史售价对比' },
           ].map((tab) => (
             <button
@@ -315,83 +319,9 @@ export const WholesalePage: React.FC = () => {
         </div>
       )}
 
-      {/* View 2: Sales Documents List */}
-      {view === 'list' && (
-        <div className="ios-card flex min-h-0 flex-1 flex-col overflow-hidden">
-          <div className="border-b border-black/[0.06] px-5 py-3.5 text-[14px] font-semibold">
-            批发与零售出库单据（点击单号可在工作台查看/打印）
-          </div>
-          <div className="flex-1 overflow-auto">
-            <table className="w-full text-left text-[13px] whitespace-nowrap">
-              <thead className="sticky top-0 bg-[#F9F9FB] text-[12px] text-[#8E8E93] border-b border-black/[0.06]">
-                <tr>
-                  <th className="px-5 py-2.5">类型</th>
-                  <th className="px-4 py-2.5">单号</th>
-                  <th className="px-4 py-2.5">日期</th>
-                  <th className="px-4 py-2.5">批发客户</th>
-                  <th className="px-4 py-2.5 text-right">总件数</th>
-                  <th className="px-4 py-2.5 text-right">销售总额</th>
-                  <th className="px-4 py-2.5 text-right">预估毛利</th>
-                  <th className="px-4 py-2.5">状态</th>
-                  <th className="px-5 py-2.5 text-right">操作</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-black/[0.05]">
-                {salesDocs.map((doc) => (
-                  <tr key={doc.id} className="hover:bg-[#F9F9FB]">
-                    <td className="px-5 py-3 font-medium">
-                      {DOC_TYPE_META[doc.docType].title}
-                    </td>
-                    <td className="px-4 py-3 tabular-nums font-semibold text-[#007AFF]">
-                      <button type="button" onClick={() => loadDocument(doc)}>
-                        {doc.docNo}
-                      </button>
-                    </td>
-                    <td className="px-4 py-3 tabular-nums text-[#8E8E93]">{doc.date}</td>
-                    <td className="px-4 py-3 font-medium">{doc.customerName}</td>
-                    <td className="px-4 py-3 text-right tabular-nums">{doc.totalCases}</td>
-                    <td className="px-4 py-3 text-right tabular-nums font-bold">
-                      ¥{doc.totalAmount.toFixed(2)}
-                    </td>
-                    <td className="px-4 py-3 text-right tabular-nums font-medium text-[#34C759]">
-                      ¥{doc.profit.toFixed(2)}
-                    </td>
-                    <td className="px-4 py-3">
-                      <span
-                        className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
-                          doc.status === 'completed'
-                            ? 'bg-[#34C759]/12 text-[#248A3D]'
-                            : doc.status === 'audited'
-                            ? 'bg-[#007AFF]/12 text-[#007AFF]'
-                            : doc.status === 'voided'
-                            ? 'bg-[#FF3B30]/12 text-[#FF3B30]'
-                            : 'bg-[#8E8E93]/15 text-[#636366]'
-                        }`}
-                      >
-                        {doc.status === 'completed'
-                          ? '已出库'
-                          : doc.status === 'audited'
-                          ? '已审核'
-                          : doc.status === 'voided'
-                          ? '已作废'
-                          : '草稿'}
-                      </span>
-                    </td>
-                    <td className="px-5 py-3 text-right">
-                      <button
-                        type="button"
-                        onClick={() => loadDocument(doc)}
-                        className="text-[12.5px] font-semibold text-[#007AFF] hover:underline"
-                      >
-                        打开单据
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
+      {/* View 2 & 3: Wholesale Docs & Customer Sales Reports */}
+      {(view === 'docs' || view === 'customers') && (
+        <WholesaleReportsView mode={view} onOpenDoc={loadDocument} />
       )}
 
       {/* View 3: Customer-Specific Historical Selling Price Comparison */}
@@ -430,6 +360,34 @@ export const WholesalePage: React.FC = () => {
                   className="h-9 w-full rounded-[10px] bg-[#F2F2F7] pr-3 pl-8 text-[12.5px] outline-none"
                 />
               </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const custName = customers.find((c) => c.id === histCustomerId)?.name ?? '客户';
+                  exportRowsToXlsx(
+                    '历史售价对比',
+                    `${custName}_历史售价对比`,
+                    histPriceRows.map(({ p, hit, caseCost, unitProfit }) => ({
+                      商品编号: p.productCode,
+                      名称: p.name,
+                      规格: p.packSpec,
+                      件成本参考: caseCost,
+                      标准批发件价: p.wholesaleCasePrice,
+                      该客户上次件价: hit ? hit.casePrice : '未成交过',
+                      该客户上次散价: hit ? hit.loosePrice : '—',
+                      单件毛利: unitProfit,
+                      上次成交日期: hit?.lastDate ?? '—',
+                      来源单号: hit?.docNo ?? '—',
+                    }))
+                  );
+                  showToast('已导出客户历史售价对比 Excel');
+                }}
+                className="ios-press flex h-9 items-center gap-1.5 rounded-[10px] bg-[#34C759]/12 px-3 text-[12px] font-semibold text-[#248A3D]"
+              >
+                <Download className="h-3.5 w-3.5" />
+                导出 Excel
+              </button>
             </div>
           </div>
 

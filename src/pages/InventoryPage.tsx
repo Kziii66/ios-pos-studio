@@ -20,6 +20,7 @@ import { useApp } from '../store/AppContext';
 import type { WholesaleProduct } from '../types';
 import { exportProductsToXlsx, importProductsFromFile } from '../utils/xlsxHelper';
 import { IosModal } from '../components/IosModal';
+import { InventoryMovementView } from '../components/InventoryMovementView';
 import {
   CUSTOMER_TIERS,
   QuotePreviewModal,
@@ -294,6 +295,7 @@ export const InventoryPage: React.FC = () => {
           {[
             { id: 'catalog' as const, label: '22列商品档案' },
             { id: 'gallery' as const, label: '商品图片报价' },
+            { id: 'movement' as const, label: '动销与异常' },
             { id: 'alerts' as const, label: `库存预警 (${lowStockCount})` },
             { id: 'stocktake' as const, label: '库存盘点' },
             { id: 'transfer' as const, label: '仓库调拨' },
@@ -678,7 +680,10 @@ export const InventoryPage: React.FC = () => {
         </div>
       )}
 
-      {/* Sub-Tab 3: Stock Alerts */}
+      {/* Sub-Tab 3: Movement & Below-Cost Alerts */}
+      {inventorySubTab === 'movement' && <InventoryMovementView />}
+
+      {/* Sub-Tab 4: Stock Alerts */}
       {inventorySubTab === 'alerts' && (
         <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto">
           <div className="ios-card flex items-center justify-between p-4">
