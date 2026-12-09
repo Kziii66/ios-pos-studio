@@ -26,6 +26,8 @@ export const MasterDataPage: React.FC = () => {
     deliveryRoutes,
     masterSubTab,
     setMasterSubTab,
+    masterSupplierSearch,
+    setMasterSupplierSearch,
     quickActionSignal,
     addSupplier,
     addCustomer,
@@ -110,6 +112,13 @@ export const MasterDataPage: React.FC = () => {
         c.phone.includes(q)
     );
   }, [customers, search]);
+
+  useEffect(() => {
+    if (masterSupplierSearch) {
+      setSearch(masterSupplierSearch);
+      setMasterSupplierSearch('');
+    }
+  }, [masterSupplierSearch, setMasterSupplierSearch]);
 
   useEffect(() => {
     if (quickActionSignal?.id === 'add_customer') {

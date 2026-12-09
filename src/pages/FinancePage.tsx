@@ -1,8 +1,17 @@
-import React, { useMemo, useState } from 'react';
-import { ArrowDownLeft, ArrowUpRight, Plus, Wallet } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  ArrowDownLeft,
+  ArrowUpRight,
+  ChevronDown,
+  ChevronRight,
+  Plus,
+  Wallet,
+} from 'lucide-react';
 import { useApp } from '../store/AppContext';
-import type { FinanceRecord, PaymentMethod } from '../types';
+import type { FinanceRecord, NavTab, PaymentMethod, PendingFinancePreset } from '../types';
+import { formatDateSlash } from '../utils/dateHelper';
 import { IosModal } from '../components/IosModal';
+import { SearchableSelect } from '../components/SearchableSelect';
 
 type FinanceTab = 'payable' | 'receivable' | 'ledger';
 
@@ -15,15 +24,132 @@ const METHOD_LABEL: Record<PaymentMethod, string> = {
 };
 
 export const FinancePage: React.FC = () => {
-  const { suppliers, customers, financeRecords, addFinanceRecord } = useApp();
+  const {
+    suppliers,
+    customers,
+    purchaseDocs,
+    salesDocs,
+    financeRecords,
+    addFinanceRecord,
+    settleDocumentCredit,
+    confirmOrderRequest,
+    pendingFinancePreset,
+    setPendingFinancePreset,
+    setActiveTab,
+    showToast,
+  } = useApp();
   const [tab, setTab] = useState<FinanceTab>('payable');
   const [modalOpen, setModalOpen] = useState(false);
+  const [returnTabAfterSave, setReturnTabAfterSave] = useState<NavTab | null>(null);
+  const [pendingOrderConfirm, setPendingOrderConfirm] = useState<
+    NonNullable<PendingFinancePreset>['pendingOrderConfirm'] | null
+  >(null);
+  const [linkedDoc, setLinkedDoc] = useState<{
+    kind: 'purchase' | 'sales';
+    id: string;
+    docNo: string;
+  } | null>(null);
+  const [expandedPartnerId, setExpandedPartnerId] = useState<string | null>(null);
 
   const [formType, setFormType] = useState<FinanceRecord['type']>('supplier_pay');
   const [partnerId, setPartnerId] = useState(suppliers[0]?.id ?? '');
   const [amount, setAmount] = useState('');
   const [method, setMethod] = useState<PaymentMethod>('transfer');
   const [remark, setRemark] = useState('');
+
+  useEffect(() => {
+    if (!pendingFinancePreset) return;
+    setTab('payable');
+    setFormType(pendingFinancePreset.type);
+    setPartnerId(pendingFinancePreset.partnerId);
+    setAmount(pendingFinancePreset.amount > 0 ? String(pendingFinancePreset.amount) : '');
+    setMethod('transfer');
+    setRemark(pendingFinancePreset.remark);
+    setReturnTabAfterSave(pendingFinancePreset.returnTab ?? null);
+    setPendingOrderConfirm(pendingFinancePreset.pendingOrderConfirm ?? null);
+    setLinkedDoc(
+      pendingFinancePreset.linkedDocId &&
+        pendingFinancePreset.linkedDocNo &&
+        pendingFinancePreset.linkedDocKind
+        ? {
+            kind: pendingFinancePreset.linkedDocKind,
+            id: pendingFinancePreset.linkedDocId,
+            docNo: pendingFinancePreset.linkedDocNo,
+          }
+        : null
+    );
+    setModalOpen(true);
+    setPendingFinancePreset(null);
+  }, [pendingFinancePreset, setPendingFinancePreset]);
+
+  const unpaidPurchasesBySupplier = useMemo(() => {
+    const map = new Map<
+      string,
+      Array<{
+        id: string;
+        docNo: string;
+        date: string;
+        totalAmount: number;
+        paidAmount: number;
+        prepaidUsed: number;
+        remaining: number;
+      }>
+    >();
+    purchaseDocs
+      .filter((d) => d.status === 'completed' && d.docType === 'inbound')
+      .forEach((d) => {
+        const usedPrepay = d.prepaidUsed ?? 0;
+        const remaining = Number(
+          Math.max(0, d.totalAmount - d.paidAmount - usedPrepay).toFixed(2)
+        );
+        if (remaining <= 0.009) return;
+        const list = map.get(d.supplierId) ?? [];
+        list.push({
+          id: d.id,
+          docNo: d.docNo,
+          date: d.date,
+          totalAmount: d.totalAmount,
+          paidAmount: d.paidAmount,
+          prepaidUsed: usedPrepay,
+          remaining,
+        });
+        map.set(d.supplierId, list);
+      });
+    return map;
+  }, [purchaseDocs]);
+
+  const unpaidSalesByCustomer = useMemo(() => {
+    const map = new Map<
+      string,
+      Array<{
+        id: string;
+        docNo: string;
+        date: string;
+        totalAmount: number;
+        receivedAmount: number;
+        remaining: number;
+      }>
+    >();
+    salesDocs
+      .filter((d) => d.status === 'completed' && d.docType !== 'return')
+      .forEach((d) => {
+        const remaining = Number(
+          Math.max(0, d.totalAmount - d.receivedAmount).toFixed(2)
+        );
+        if (remaining <= 0.009) return;
+        const list = map.get(d.customerId) ?? [];
+        list.push({
+          id: d.id,
+          docNo: d.docNo,
+          date: d.date,
+          totalAmount: d.totalAmount,
+          receivedAmount: d.receivedAmount,
+          remaining,
+        });
+        map.set(d.customerId, list);
+      });
+    return map;
+  }, [salesDocs]);
 
   const totalPayable = useMemo(
     () => suppliers.reduce((s, x) => s + x.payableBalance, 0),
@@ -38,39 +164,91 @@ export const FinancePage: React.FC = () => {
     [customers]
   );
 
-  const openModal = (type: FinanceRecord['type'], presetPartnerId?: string) => {
+  const openModal = (
+    type: FinanceRecord['type'],
+    presetPartnerId?: string,
+    presetAmount?: number,
+    presetRemark?: string,
+    presetDoc?: { kind: 'purchase' | 'sales'; id: string; docNo: string }
+  ) => {
     setFormType(type);
     if (type === 'customer_receive') {
       setPartnerId(presetPartnerId || customers[0]?.id || '');
     } else {
       setPartnerId(presetPartnerId || suppliers[0]?.id || '');
     }
-    setAmount('');
+    setAmount(presetAmount && presetAmount > 0 ? String(presetAmount) : '');
     setMethod('transfer');
-    setRemark('');
+    setRemark(presetRemark ?? '');
+    setLinkedDoc(presetDoc ?? null);
+    setPendingOrderConfirm(null);
+    setReturnTabAfterSave(null);
     setModalOpen(true);
+  };
+
+  const handleCancelModal = () => {
+    setModalOpen(false);
+    const hadOrder = Boolean(pendingOrderConfirm);
+    const dest = returnTabAfterSave;
+    setPendingOrderConfirm(null);
+    setLinkedDoc(null);
+    setReturnTabAfterSave(null);
+    if (dest) {
+      setActiveTab(dest);
+      if (hadOrder) {
+        showToast('已取消预付款登记，原订货提醒仍保留在待确认列表', 'info');
+      }
+    }
   };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const amt = Number(amount);
     if (!amt || amt <= 0) return;
-    const partnerName =
-      formType === 'customer_receive'
-        ? customers.find((c) => c.id === partnerId)?.name ?? ''
-        : suppliers.find((s) => s.id === partnerId)?.name ?? '';
 
-    addFinanceRecord({
-      type: formType,
-      partnerId,
-      partnerName,
-      date: new Date().toISOString().slice(0, 10),
-      amount: amt,
-      method,
-      handler: '出纳小陈',
-      remark: remark.trim() || '常规往来结算',
-    });
+    if (linkedDoc) {
+      settleDocumentCredit({
+        docKind: linkedDoc.kind,
+        docId: linkedDoc.id,
+        amount: amt,
+        method,
+        remark: remark.trim() || `核销赊账单 ${linkedDoc.docNo}`,
+      });
+    } else {
+      const partnerName =
+        formType === 'customer_receive'
+          ? customers.find((c) => c.id === partnerId)?.name ?? ''
+          : suppliers.find((s) => s.id === partnerId)?.name ?? '';
+
+      addFinanceRecord({
+        type: formType,
+        partnerId,
+        partnerName,
+        date: new Date().toISOString().slice(0, 10),
+        amount: amt,
+        method,
+        handler: '出纳小陈',
+        remark: remark.trim() || '常规往来结算',
+      });
+    }
+
+    if (pendingOrderConfirm) {
+      confirmOrderRequest({
+        ...pendingOrderConfirm,
+        jumpToFinance: false,
+        markPaymentRegistered: true,
+      });
+      setPendingOrderConfirm(null);
+    }
+
+    setLinkedDoc(null);
     setModalOpen(false);
+    if (returnTabAfterSave) {
+      const dest = returnTabAfterSave;
+      setReturnTabAfterSave(null);
+      setActiveTab(dest);
+      showToast('预付款登记完成，已自动返回「订货确认」');
+    }
   };
 
   return (
@@ -170,38 +348,137 @@ export const FinancePage: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-black/[0.05]">
-              {suppliers.map((s) => (
-                <tr key={s.id} className="hover:bg-[#F9F9FB]">
-                  <td className="px-5 py-3 tabular-nums text-[#8E8E93]">{s.code}</td>
-                  <td className="px-4 py-3 font-semibold text-[#1C1C1E]">{s.name}</td>
-                  <td className="px-4 py-3 text-[#8E8E93]">{s.category}</td>
-                  <td className="px-4 py-3 tabular-nums text-[#3A3A3C]">
-                    {s.contact} · {s.phone}
-                  </td>
-                  <td className="px-4 py-3 text-right tabular-nums text-[#007AFF]">
-                    ¥{s.prepaidBalance.toFixed(2)}
-                  </td>
-                  <td className="px-4 py-3 text-right tabular-nums font-bold text-[#FF3B30]">
-                    ¥{s.payableBalance.toFixed(2)}
-                  </td>
-                  <td className="px-5 py-3 text-right space-x-2">
-                    <button
-                      type="button"
-                      onClick={() => openModal('supplier_pay', s.id)}
-                      className="rounded-[8px] bg-[#007AFF]/10 px-3 py-1 text-[12px] font-semibold text-[#007AFF] hover:bg-[#007AFF]/18"
-                    >
-                      付款核销
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openModal('supplier_prepay', s.id)}
-                      className="rounded-[8px] bg-[#F2F2F7] px-3 py-1 text-[12px] font-medium text-[#3A3A3C] hover:bg-[#E5E5EA]"
-                    >
-                      预付
-                    </button>
-                  </td>
-                </tr>
-              ))}
+              {suppliers.map((s) => {
+                const unpaidBills = unpaidPurchasesBySupplier.get(s.id) ?? [];
+                const isExpanded = expandedPartnerId === `sup-${s.id}`;
+                return (
+                  <React.Fragment key={s.id}>
+                    <tr className="hover:bg-[#F9F9FB]">
+                      <td className="px-5 py-3 tabular-nums text-[#8E8E93]">{s.code}</td>
+                      <td className="px-4 py-3 font-semibold text-[#1C1C1E]">{s.name}</td>
+                      <td className="px-4 py-3 text-[#8E8E93]">{s.category}</td>
+                      <td className="px-4 py-3 tabular-nums text-[#3A3A3C]">
+                        {s.contact} · {s.phone}
+                      </td>
+                      <td className="px-4 py-3 text-right tabular-nums text-[#007AFF]">
+                        ¥{s.prepaidBalance.toFixed(2)}
+                      </td>
+                      <td className="px-4 py-3 text-right tabular-nums font-bold text-[#FF3B30]">
+                        ¥{s.payableBalance.toFixed(2)}
+                      </td>
+                      <td className="px-5 py-3 text-right space-x-2">
+                        {unpaidBills.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedPartnerId(isExpanded ? null : `sup-${s.id}`)
+                            }
+                            className="inline-flex items-center gap-1 rounded-[8px] bg-[#FF9500]/15 px-2.5 py-1 text-[12px] font-semibold text-[#C97000] hover:bg-[#FF9500]/25"
+                          >
+                            {isExpanded ? (
+                              <ChevronDown className="h-3.5 w-3.5" />
+                            ) : (
+                              <ChevronRight className="h-3.5 w-3.5" />
+                            )}
+                            赊账单据 ({unpaidBills.length})
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => openModal('supplier_pay', s.id)}
+                          className="rounded-[8px] bg-[#007AFF]/10 px-3 py-1 text-[12px] font-semibold text-[#007AFF] hover:bg-[#007AFF]/18"
+                        >
+                          付款核销
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openModal('supplier_prepay', s.id)}
+                          className="rounded-[8px] bg-[#F2F2F7] px-3 py-1 text-[12px] font-medium text-[#3A3A3C] hover:bg-[#E5E5EA]"
+                        >
+                          预付
+                        </button>
+                      </td>
+                    </tr>
+                    {isExpanded && unpaidBills.length > 0 && (
+                      <tr className="bg-[#F9F9FB]">
+                        <td colSpan={7} className="px-6 py-3">
+                          <div className="rounded-[12px] border border-black/[0.06] bg-white overflow-hidden">
+                            <table className="w-full text-left text-[12px]">
+                              <thead className="bg-[#F2F2F7]/80 text-[#8E8E93]">
+                                <tr>
+                                  <th className="px-3 py-2">进货单号</th>
+                                  <th className="px-3 py-2">日期</th>
+                                  <th className="px-3 py-2 text-right">单据总额</th>
+                                  <th className="px-3 py-2 text-right">已付</th>
+                                  <th className="px-3 py-2 text-right">预付抵扣</th>
+                                  <th className="px-3 py-2 text-right">剩余赊账</th>
+                                  <th className="px-3 py-2 text-right">单据核销</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-black/[0.05]">
+                                {unpaidBills.map((b) => (
+                                  <tr key={b.id}>
+                                    <td className="px-3 py-2 font-semibold tabular-nums text-[#007AFF]">
+                                      {b.docNo}
+                                    </td>
+                                    <td className="px-3 py-2 tabular-nums text-[#8E8E93]">
+                                      {formatDateSlash(b.date)}
+                                    </td>
+                                    <td className="px-3 py-2 text-right tabular-nums">
+                                      ¥{b.totalAmount.toFixed(2)}
+                                    </td>
+                                    <td className="px-3 py-2 text-right tabular-nums text-[#34C759]">
+                                      ¥{b.paidAmount.toFixed(2)}
+                                    </td>
+                                    <td className="px-3 py-2 text-right tabular-nums text-[#5856D6]">
+                                      ¥{b.prepaidUsed.toFixed(2)}
+                                    </td>
+                                    <td className="px-3 py-2 text-right tabular-nums font-bold text-[#FF3B30]">
+                                      ¥{b.remaining.toFixed(2)}
+                                    </td>
+                                    <td className="px-3 py-2 text-right space-x-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          settleDocumentCredit({
+                                            docKind: 'purchase',
+                                            docId: b.id,
+                                            amount: b.remaining,
+                                            method: 'transfer',
+                                            remark: `全额结清进货单 ${b.docNo}`,
+                                          })
+                                        }
+                                        className="rounded-[7px] bg-[#34C759] px-2.5 py-1 text-[11px] font-semibold text-white"
+                                      >
+                                        全额结清
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          openModal(
+                                            'supplier_pay',
+                                            s.id,
+                                            b.remaining,
+                                            `部分还款 ${b.docNo}`,
+                                            { kind: 'purchase', id: b.id, docNo: b.docNo }
+                                          )
+                                        }
+                                        className="rounded-[7px] bg-[#007AFF]/10 px-2.5 py-1 text-[11px] font-semibold text-[#007AFF]"
+                                      >
+                                        部分还款
+                                      </button>
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </React.Fragment>
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -223,37 +500,132 @@ export const FinancePage: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-black/[0.05]">
-              {customers.map((c) => (
-                <tr key={c.id} className="hover:bg-[#F9F9FB]">
-                  <td className="px-5 py-3 tabular-nums text-[#8E8E93]">{c.code}</td>
-                  <td className="px-4 py-3 font-semibold text-[#1C1C1E]">{c.name}</td>
-                  <td className="px-4 py-3">
-                    <span className="rounded-full bg-[#007AFF]/10 px-2.5 py-0.5 text-[11px] font-semibold text-[#007AFF]">
-                      {c.level}
-                    </span>
-                  </td>
-                  <td className="px-4 py-3 text-[#8E8E93]">{c.route}</td>
-                  <td className="px-4 py-3 tabular-nums text-[#3A3A3C]">
-                    {c.contact} · {c.phone}
-                  </td>
-                  <td
-                    className={`px-4 py-3 text-right tabular-nums font-bold ${
-                      c.receivableBalance > 0 ? 'text-[#34C759]' : 'text-[#8E8E93]'
-                    }`}
-                  >
-                    ¥{c.receivableBalance.toFixed(2)}
-                  </td>
-                  <td className="px-5 py-3 text-right">
-                    <button
-                      type="button"
-                      onClick={() => openModal('customer_receive', c.id)}
-                      className="rounded-[8px] bg-[#34C759]/12 px-3 py-1 text-[12px] font-semibold text-[#248A3D] hover:bg-[#34C759]/20"
-                    >
-                      收款核销
-                    </button>
-                  </td>
-                </tr>
-              ))}
+              {customers.map((c) => {
+                const unpaidBills = unpaidSalesByCustomer.get(c.id) ?? [];
+                const isExpanded = expandedPartnerId === `cus-${c.id}`;
+                return (
+                  <React.Fragment key={c.id}>
+                    <tr className="hover:bg-[#F9F9FB]">
+                      <td className="px-5 py-3 tabular-nums text-[#8E8E93]">{c.code}</td>
+                      <td className="px-4 py-3 font-semibold text-[#1C1C1E]">{c.name}</td>
+                      <td className="px-4 py-3">
+                        <span className="rounded-full bg-[#007AFF]/10 px-2.5 py-0.5 text-[11px] font-semibold text-[#007AFF]">
+                          {c.level}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-[#8E8E93]">{c.route}</td>
+                      <td className="px-4 py-3 tabular-nums text-[#3A3A3C]">
+                        {c.contact} · {c.phone}
+                      </td>
+                      <td
+                        className={`px-4 py-3 text-right tabular-nums font-bold ${
+                          c.receivableBalance > 0 ? 'text-[#34C759]' : 'text-[#8E8E93]'
+                        }`}
+                      >
+                        ¥{c.receivableBalance.toFixed(2)}
+                      </td>
+                      <td className="px-5 py-3 text-right space-x-2">
+                        {unpaidBills.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedPartnerId(isExpanded ? null : `cus-${c.id}`)
+                            }
+                            className="inline-flex items-center gap-1 rounded-[8px] bg-[#FF9500]/15 px-2.5 py-1 text-[12px] font-semibold text-[#C97000] hover:bg-[#FF9500]/25"
+                          >
+                            {isExpanded ? (
+                              <ChevronDown className="h-3.5 w-3.5" />
+                            ) : (
+                              <ChevronRight className="h-3.5 w-3.5" />
+                            )}
+                            赊账单据 ({unpaidBills.length})
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => openModal('customer_receive', c.id)}
+                          className="rounded-[8px] bg-[#34C759]/12 px-3 py-1 text-[12px] font-semibold text-[#248A3D] hover:bg-[#34C759]/20"
+                        >
+                          收款核销
+                        </button>
+                      </td>
+                    </tr>
+                    {isExpanded && unpaidBills.length > 0 && (
+                      <tr className="bg-[#F9F9FB]">
+                        <td colSpan={7} className="px-6 py-3">
+                          <div className="rounded-[12px] border border-black/[0.06] bg-white overflow-hidden">
+                            <table className="w-full text-left text-[12px]">
+                              <thead className="bg-[#F2F2F7]/80 text-[#8E8E93]">
+                                <tr>
+                                  <th className="px-3 py-2">销售单号</th>
+                                  <th className="px-3 py-2">日期</th>
+                                  <th className="px-3 py-2 text-right">单据总额</th>
+                                  <th className="px-3 py-2 text-right">已收</th>
+                                  <th className="px-3 py-2 text-right">剩余赊账</th>
+                                  <th className="px-3 py-2 text-right">单据核销</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-black/[0.05]">
+                                {unpaidBills.map((b) => (
+                                  <tr key={b.id}>
+                                    <td className="px-3 py-2 font-semibold tabular-nums text-[#007AFF]">
+                                      {b.docNo}
+                                    </td>
+                                    <td className="px-3 py-2 tabular-nums text-[#8E8E93]">
+                                      {formatDateSlash(b.date)}
+                                    </td>
+                                    <td className="px-3 py-2 text-right tabular-nums">
+                                      ¥{b.totalAmount.toFixed(2)}
+                                    </td>
+                                    <td className="px-3 py-2 text-right tabular-nums text-[#34C759]">
+                                      ¥{b.receivedAmount.toFixed(2)}
+                                    </td>
+                                    <td className="px-3 py-2 text-right tabular-nums font-bold text-[#FF9500]">
+                                      ¥{b.remaining.toFixed(2)}
+                                    </td>
+                                    <td className="px-3 py-2 text-right space-x-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          settleDocumentCredit({
+                                            docKind: 'sales',
+                                            docId: b.id,
+                                            amount: b.remaining,
+                                            method: 'transfer',
+                                            remark: `全额收回销售单 ${b.docNo}`,
+                                          })
+                                        }
+                                        className="rounded-[7px] bg-[#34C759] px-2.5 py-1 text-[11px] font-semibold text-white"
+                                      >
+                                        全额结清
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          openModal(
+                                            'customer_receive',
+                                            c.id,
+                                            b.remaining,
+                                            `部分收款 ${b.docNo}`,
+                                            { kind: 'sales', id: b.id, docNo: b.docNo }
+                                          )
+                                        }
+                                        className="rounded-[7px] bg-[#007AFF]/10 px-2.5 py-1 text-[11px] font-semibold text-[#007AFF]"
+                                      >
+                                        部分收款
+                                      </button>
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </React.Fragment>
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -303,7 +675,14 @@ export const FinancePage: React.FC = () => {
                   <td className="px-4 py-3 text-right tabular-nums font-bold">
                     ¥{rec.amount.toFixed(2)}
                   </td>
-                  <td className="px-5 py-3 text-[#8E8E93]">{rec.remark}</td>
+                  <td className="px-5 py-3 text-[#8E8E93]">
+                    {rec.linkedDocNo && (
+                      <span className="mr-1.5 rounded bg-[#007AFF]/10 px-1.5 py-0.5 text-[10.5px] font-semibold tabular-nums text-[#007AFF]">
+                        关联 {rec.linkedDocNo}
+                      </span>
+                    )}
+                    {rec.remark}
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -314,13 +693,20 @@ export const FinancePage: React.FC = () => {
       {/* Payment / Receipt Modal */}
       <IosModal
         open={modalOpen}
-        onClose={() => setModalOpen(false)}
+        onClose={handleCancelModal}
         title={
-          formType === 'customer_receive'
-            ? '登记客户收款核销'
-            : formType === 'supplier_prepay'
-            ? '登记采购预付单'
-            : '登记供应商采购付款'
+          linkedDoc
+            ? `核销赊账单据 ${linkedDoc.docNo}`
+            : formType === 'customer_receive'
+              ? '登记客户收款核销'
+              : formType === 'supplier_prepay'
+                ? '登记采购预付单'
+                : '登记供应商采购付款'
+        }
+        subtitle={
+          pendingOrderConfirm
+            ? '提交后将确认订货并自动返回「订货确认」；点击取消则返回且保留原订货提醒'
+            : undefined
         }
         maxWidth="max-w-md"
       >
@@ -329,23 +715,25 @@ export const FinancePage: React.FC = () => {
             <label className="mb-1 block text-[12px] text-[#8E8E93]">
               {formType === 'customer_receive' ? '批发客户' : '供应商'}
             </label>
-            <select
+            <SearchableSelect
+              disabled={Boolean(linkedDoc)}
               value={partnerId}
-              onChange={(e) => setPartnerId(e.target.value)}
-              className="h-10 w-full rounded-[10px] border border-black/10 bg-white px-3"
-            >
-              {formType === 'customer_receive'
-                ? customers.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name} (应收 ¥{c.receivableBalance.toFixed(2)})
-                    </option>
-                  ))
-                : suppliers.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.name} (应付 ¥{s.payableBalance.toFixed(2)})
-                    </option>
-                  ))}
-            </select>
+              onChange={setPartnerId}
+              options={
+                formType === 'customer_receive'
+                  ? customers.map((c) => ({
+                      id: c.id,
+                      label: c.name,
+                      badge: `应收 ¥${c.receivableBalance.toFixed(2)}`,
+                    }))
+                  : suppliers.map((s) => ({
+                      id: s.id,
+                      label: s.name,
+                      badge: `应付 ¥${s.payableBalance.toFixed(2)}`,
+                    }))
+              }
+              placeholder={formType === 'customer_receive' ? '搜索客户...' : '搜索供应商...'}
+            />
           </div>
 
           <div className="grid grid-cols-2 gap-3">
@@ -391,7 +779,7 @@ export const FinancePage: React.FC = () => {
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"
-              onClick={() => setModalOpen(false)}
+              onClick={handleCancelModal}
               className="ios-press rounded-[11px] bg-[#E5E5EA] px-4 py-2 font-medium"
             >
               取消

@@ -1,11 +1,15 @@
 export type NavTab =
   | 'purchase'
+  | 'order_workflow'
   | 'wholesale'
   | 'retail'
   | 'inventory'
+  | 'wms'
   | 'finance'
   | 'master'
   | 'analytics';
+
+export type UserRole = 'manager' | 'staff';
 
 export type PaymentMethod = 'wechat' | 'alipay' | 'cash' | 'card' | 'transfer';
 
@@ -22,7 +26,8 @@ export interface WholesaleProduct {
   packSpec: string;         // 包装规格 (如 1x30, 1x48, 1x120)
   latestLooseCost: number;  // 散最新进价
   model: string;            // 型号
-  stock: number;            // 库存数 (以散/基本单位计，或按件换算)
+  stock: number;            // 库存数 (三仓合计总库存)
+  warehouseStocks?: Record<string, number>; // 分仓库存: 总仓 / 新铺 / 红旗仓
   availableStock: number;   // 可用库存
   latestCaseCost: number;   // 件最新进价
   remark: string;           // 备注
@@ -121,6 +126,8 @@ export interface PurchaseDocument {
   totalLooseQty: number;
   totalAmount: number;
   paidAmount: number;
+  prepaidUsed?: number;
+  settlementMode?: 'credit' | 'paid' | 'partial';
 }
 
 export type SalesDocType = 'order' | 'outbound' | 'return';
@@ -148,6 +155,13 @@ export interface SalesDocument {
   profit: number;
   receivedAmount: number;
   paymentMethod: PaymentMethod;
+  settlementMode?: 'credit' | 'paid' | 'partial';
+  // WMS state-machine fields
+  wmsSent?: boolean;
+  wmsStatus?: 'none' | 'dispatched' | 'picking' | 'checking' | 'staged' | 'delivered';
+  wmsDispatcher?: string;
+  wmsDispatchedAt?: string;
+  wmsDiff?: number;
 }
 
 export interface FinanceRecord {
@@ -161,6 +175,8 @@ export interface FinanceRecord {
   method: PaymentMethod;
   handler: string;
   remark: string;
+  linkedDocId?: string;
+  linkedDocNo?: string;
 }
 
 export interface StocktakeRecord {
@@ -178,6 +194,7 @@ export interface StocktakeRecord {
   }>;
   totalDiffValue: number;
   note: string;
+  mode?: 'manual' | 'micro_fix' | 'auto_transfer_balance';
 }
 
 export interface TransferRecord {
@@ -189,6 +206,11 @@ export interface TransferRecord {
     productId: string;
     name: string;
     qty: number;
+    autoBalancedQty?: number;
+    fromBefore?: number;
+    fromAfter?: number;
+    toBefore?: number;
+    toAfter?: number;
   }>;
   note: string;
 }
@@ -201,6 +223,253 @@ export interface CustomerProductPrice {
   lastDate: string;
   docNo: string;
 }
+
+export type PickPriority = '即时' | '明天' | '等通知' | '下一批';
+export type WmsRole = '拣货' | '复核' | '装车' | '卸货' | '盘点';
+
+export interface PickScheme {
+  id: string;
+  name: string;
+  zone: string;
+  splitCaseLoose: boolean;
+  sortByBin: boolean;
+  fallbackNoBinZone: boolean;
+  excludedProductIds: string[];
+  enabled: boolean;
+}
+
+export interface PickTaskLine {
+  id: string;
+  productId: string;
+  productCode: string;
+  name: string;
+  packSpec: string;
+  binLocation: string;
+  unitType: '整件' | '散件';
+  expectedQty: number;
+  pickedQty: number;
+  shortageQty: number;
+  shortageReason?: string;
+}
+
+export interface WmsWarehouse {
+  id: string;
+  code: string;
+  name: string;
+  store: string;
+}
+
+export interface WmsZone {
+  id: string;
+  warehouseId: string;
+  code: string;
+  name: string;
+  splitMax?: number;
+  splitMin?: number;
+}
+
+export interface WmsPicker {
+  id: string;
+  zoneId: string;
+  code: string;
+  name: string;
+  priority: number;
+}
+
+export interface WmsExcludedItem {
+  id: string;
+  type: '商品' | '分类';
+  code: string;
+  name: string;
+}
+
+export interface PickTask {
+  id: string;
+  taskNo: string;
+  salesDocId: string;
+  salesDocNo: string;
+  customerName: string;
+  route: string;
+  zone: string;
+  priority: PickPriority;
+  status: 'pending' | 'picking' | 'to_check' | 'checked' | 'voided';
+  assignee: string;
+  reviewStation?: string;
+  paused?: boolean;
+  pickLevel?: string;
+  summaryNo?: string;
+  totalBoxes?: number;
+  checkedLines?: Array<{ lineId: string; boxNo: number; checkedQty: number; seq: number }>;
+  createdAt: string;
+  startedAt?: string;
+  completedAt?: string;
+  lines: PickTaskLine[];
+}
+
+export interface CustomerToteBalance {
+  id: string;
+  customerCode: string;
+  customerName: string;
+  qty: number;
+}
+
+export interface CustomerToteLog {
+  id: string;
+  customerCode: string;
+  customerName: string;
+  type: 'issue' | 'recycle';
+  qty: number;
+  deliveryNo?: string;
+  operator: string;
+  createdAt: string;
+  note?: string;
+}
+
+export interface HeldReviewOrder {
+  id: string;
+  salesDocNo: string;
+  taskId: string;
+  currentBoxNo: number;
+  checkedEntries: Array<{
+    seq: number;
+    lineId: string;
+    productCode: string;
+    name: string;
+    barcode: string;
+    model: string;
+    qty: number;
+    boxNo: number;
+  }>;
+  savedAt: string;
+}
+
+export interface ToteBox {
+  id: string;
+  code: string;
+  status: 'idle' | 'staged' | 'in_transit' | 'to_return';
+  boundPackNo?: string;
+  boundCustomer?: string;
+  updatedAt: string;
+}
+
+export interface WmsCheckRecord {
+  id: string;
+  checkNo: string;
+  prefix: 'PG' | 'RH' | 'PH';
+  sourceDocNo: string;
+  customerName: string;
+  operator: string;
+  role: WmsRole;
+  createdAt: string;
+  totalExpected: number;
+  totalActual: number;
+  diffQty: number;
+  toteCodes: string[];
+  status: 'active' | 'voided';
+  note: string;
+}
+
+export interface StagingItem {
+  id: string;
+  packNo: string;
+  salesDocId: string;
+  salesDocNo: string;
+  customerName: string;
+  route: string;
+  toteCodes: string[];
+  totalCases: number;
+  packedCases: number;
+  stagedCases: number;
+  handler: string;
+  maker: string;
+  remark: string;
+  salesDate: string;
+  stagedAt: string;
+  status: 'staged' | 'shipped' | 'returned';
+  driver?: string;
+}
+
+export interface ReturnDiffRecord {
+  id: string;
+  checkNo: string;
+  returnDocNo: string;
+  customerName: string;
+  productCode: string;
+  barcode: string;
+  productName: string;
+  warehouseName: string;
+  maker: string;
+  checker: string;
+  expectedQty: number;
+  qualifiedQty: number;
+  defectiveQty: number;
+  diffQty: number;
+  resolution:
+    | 'pending'
+    | 'transport_damage'
+    | 'customer_short'
+    | 'warehouse_error'
+    | 'waived';
+  resolvedNote?: string;
+  stocktakeGenerated?: boolean;
+  stocktakeNo?: string;
+  createdAt: string;
+}
+
+export interface OrderRequest {
+  id: string;
+  reqNo: string;
+  productId: string;
+  productCode: string;
+  productName: string;
+  packSpec: string;
+  packSize: number;
+  supplierId: string;
+  supplierName: string;
+  caseQty: number;
+  looseQty: number;
+  unitCost: number;
+  estimatedAmount: number;
+  requestedBy: string;
+  requestedAt: string;
+  note: string;
+  status: 'pending' | 'confirmed' | 'received' | 'rejected';
+  confirmedBy?: string;
+  confirmedAt?: string;
+  deadlineDays?: number;
+  deadlineDate?: string;
+  linkedPurchaseDocNo?: string;
+  paymentRegistered?: boolean;
+}
+
+export type PendingFinancePreset = {
+  type: FinanceRecord['type'];
+  partnerId: string;
+  amount: number;
+  remark: string;
+  orderRequestId?: string;
+  returnTab?: NavTab;
+  pendingOrderConfirm?: {
+    id: string;
+    deadlineDays: number;
+    deadlineDate: string;
+    supplierId: string;
+    caseQty: number;
+    looseQty: number;
+  };
+  linkedDocId?: string;
+  linkedDocNo?: string;
+  linkedDocKind?: 'purchase' | 'sales';
+} | null;
+
+export type PendingPurchasePreset = {
+  supplierId: string;
+  productId: string;
+  caseQty: number;
+  looseQty: number;
+  orderRequestId?: string;
+  remark?: string;
+} | null;
 
 export interface ToastMessage {
   id: string;

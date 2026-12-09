@@ -2,6 +2,7 @@ import React from 'react';
 import { Package, Printer } from 'lucide-react';
 import type { WholesaleProduct } from '../types';
 import { IosModal } from './IosModal';
+import { formatDateCn, getTodayStr } from '../utils/dateHelper';
 
 export interface CustomerTierConfig {
   label: '一级批发' | '二级批发' | '商超客户';
@@ -27,7 +28,7 @@ export const QuotePreviewModal: React.FC<QuotePreviewModalProps> = ({
   products,
   tier,
 }) => {
-  const today = new Date().toLocaleDateString('zh-CN');
+  const today = formatDateCn(getTodayStr());
 
   return (
     <IosModal

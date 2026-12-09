@@ -2,10 +2,12 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Barcode,
+  Building2,
   CheckCircle2,
   Minus,
   Package,
   Plus,
+  Printer,
   Search,
   ShoppingBag,
   Tag,
@@ -14,6 +16,11 @@ import {
 import { useApp } from '../store/AppContext';
 import type { PaymentMethod, SalesDocument, WholesaleProduct } from '../types';
 import { productToBillLine } from '../components/DualGridBilling';
+import {
+  getReceiptSettings,
+  printRetailReceipt,
+  type RetailReceiptData,
+} from '../components/RetailReceiptModal';
 import { playErrorTone, playScanBeep, playSuccessChime } from '../utils/sound';
 
 interface RetailCartLine {
@@ -30,6 +37,7 @@ export const RetailPage: React.FC = () => {
     soundEnabled,
     saveSalesDoc,
     updateSalesStatus,
+    jumpToMasterSupplier,
     showToast,
   } = useApp();
 
@@ -42,9 +50,10 @@ export const RetailPage: React.FC = () => {
     [products, inspectedProductId]
   );
   const [bargainPriceInput, setBargainPriceInput] = useState<string>(
-    () => (products[3] ?? products[0])?.wholesaleLoosePrice.toFixed(2) ?? ''
+    () => (products[3] ?? products[0])?.wholesaleLoosePrice.toFixed(1) ?? ''
   );
   const [cart, setCart] = useState<RetailCartLine[]>([]);
+  const [lastReceipt, setLastReceipt] = useState<RetailReceiptData | null>(null);
   const barcodeRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -74,7 +83,7 @@ export const RetailPage: React.FC = () => {
   const selectForInspect = (p: WholesaleProduct) => {
     playScanBeep(soundEnabled);
     setInspectedProductId(p.id);
-    setBargainPriceInput(p.wholesaleLoosePrice.toFixed(2));
+    setBargainPriceInput(p.wholesaleLoosePrice.toFixed(1));
   };
 
   const handleBarcodeEnter = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -112,7 +121,7 @@ export const RetailPage: React.FC = () => {
       return [...prev, { product: inspectedProduct, qty: 1, actualPrice: parsedPrice }];
     });
     showToast(
-      `已加入零售单：${inspectedProduct.name}（实售 ¥${parsedPrice.toFixed(2)}）`
+      `已加入零售单：${inspectedProduct.name}（实售 ¥${parsedPrice.toFixed(1)}）`
     );
   };
 
@@ -145,10 +154,10 @@ export const RetailPage: React.FC = () => {
     const actualTotal = cart.reduce((s, l) => s + l.actualPrice * l.qty, 0);
     const totalCost = cart.reduce((s, l) => s + l.product.costPrice * l.qty, 0);
     return {
-      standardTotal: Number(standardTotal.toFixed(2)),
-      actualTotal: Number(actualTotal.toFixed(2)),
-      bargainDiscount: Number(Math.max(0, standardTotal - actualTotal).toFixed(2)),
-      profit: Number((actualTotal - totalCost).toFixed(2)),
+      standardTotal: Number(standardTotal.toFixed(1)),
+      actualTotal: Number(actualTotal.toFixed(1)),
+      bargainDiscount: Number(Math.max(0, standardTotal - actualTotal).toFixed(1)),
+      profit: Number((actualTotal - totalCost).toFixed(1)),
       count: cart.reduce((s, l) => s + l.qty, 0),
     };
   }, [cart]);
@@ -170,7 +179,7 @@ export const RetailPage: React.FC = () => {
         looseQty: line.qty,
         loosePrice: line.actualPrice,
         discount: discountPct,
-        amount: Number((line.actualPrice * line.qty).toFixed(2)),
+        amount: Number((line.actualPrice * line.qty).toFixed(1)),
         discountAmount: Number(
           Math.max(0, (line.product.wholesaleLoosePrice - line.actualPrice) * line.qty).toFixed(
             2
@@ -180,7 +189,7 @@ export const RetailPage: React.FC = () => {
     });
 
     const totalCost = Number(
-      cart.reduce((s, l) => s + l.product.costPrice * l.qty, 0).toFixed(2)
+      cart.reduce((s, l) => s + l.product.costPrice * l.qty, 0).toFixed(1)
     );
 
     const doc: SalesDocument = {
@@ -196,7 +205,7 @@ export const RetailPage: React.FC = () => {
       handler: '零售收银员',
       remark:
         cartSummary.bargainDiscount > 0
-          ? `门店议价成交（让利 ¥${cartSummary.bargainDiscount.toFixed(2)}）`
+          ? `门店议价成交（让利 ¥${cartSummary.bargainDiscount.toFixed(1)}）`
           : '门店标准零售',
       maker: '零售收银员',
       auditor: '系统自动',
@@ -206,21 +215,55 @@ export const RetailPage: React.FC = () => {
       totalLooseQty: cartSummary.count,
       totalAmount: cartSummary.actualTotal,
       totalCost,
-      profit: Number((cartSummary.actualTotal - totalCost).toFixed(2)),
+      profit: Number((cartSummary.actualTotal - totalCost).toFixed(1)),
       receivedAmount: cartSummary.actualTotal,
       paymentMethod: method,
+    };
+
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const printedAt = `${today} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(
+      now.getSeconds()
+    )}`;
+    const paymentLabel =
+      method === 'wechat' ? '微信收款' : method === 'alipay' ? '支付宝' : '现金收款';
+
+    const receipt: RetailReceiptData = {
+      docNo: doc.docNo,
+      date: today,
+      printedAt,
+      paymentLabel,
+      remark: '',
+      items: cart.map((line) => ({
+        name: line.product.name,
+        barcode: line.product.barcode,
+        productCode: line.product.productCode,
+        qty: line.qty,
+        unit: '个',
+        standardPrice: line.product.wholesaleLoosePrice,
+        actualPrice: line.actualPrice,
+        amount: Number((line.actualPrice * line.qty).toFixed(1)),
+      })),
+      standardTotal: Number(cartSummary.standardTotal.toFixed(1)),
+      actualTotal: Number(cartSummary.actualTotal.toFixed(1)),
     };
 
     saveSalesDoc(doc);
     updateSalesStatus(doc.id, 'completed');
     playSuccessChime(soundEnabled);
+    setLastReceipt(receipt);
+    const { paperWidth, qrDataUrl } = getReceiptSettings();
+    printRetailReceipt(receipt, paperWidth, qrDataUrl);
     setCart([]);
-    showToast(`零售成交 ¥${cartSummary.actualTotal.toFixed(2)}，标准零售价未受影响`);
+    showToast(`零售成交 ¥${cartSummary.actualTotal.toFixed(1)}，已自动打印小票`);
   };
 
+  const inspectedLatestPurchaseCost = inspectedProduct
+    ? inspectedProduct.latestLooseCost || inspectedProduct.costPrice
+    : 0;
   const inspectedBargainNum = Number(bargainPriceInput) || 0;
   const isBelowCost =
-    inspectedProduct !== null && inspectedBargainNum < inspectedProduct.costPrice;
+    inspectedProduct !== null && inspectedBargainNum < inspectedLatestPurchaseCost;
 
   return (
     <div className="flex h-full flex-col gap-3.5 overflow-hidden p-5">
@@ -234,6 +277,20 @@ export const RetailPage: React.FC = () => {
             扫码/输条码查询标准推荐零售价；支持按客人讲价调整本单实售价并成交（不修改商品档案标准价）
           </p>
         </div>
+
+        <button
+          type="button"
+          disabled={!lastReceipt}
+          onClick={() => {
+            if (!lastReceipt) return;
+            const { paperWidth, qrDataUrl } = getReceiptSettings();
+            printRetailReceipt(lastReceipt, paperWidth, qrDataUrl);
+          }}
+          className="ios-press flex h-9 items-center gap-1.5 rounded-[11px] bg-white px-3.5 text-[12.5px] font-semibold text-[#1C1C1E] border border-black/[0.08] shadow-2xs disabled:opacity-40"
+        >
+          <Printer className="h-4 w-4 text-[#007AFF]" />
+          {lastReceipt ? `补打小票 (${lastReceipt.docNo})` : '补打上一单小票'}
+        </button>
       </div>
 
       {/* Main Split Workspace */}
@@ -280,9 +337,22 @@ export const RetailPage: React.FC = () => {
                   </div>
                 </div>
 
-                <span className="rounded-full bg-[#F2F2F7] px-3 py-1 text-[12px] font-semibold tabular-nums text-[#3A3A3C]">
-                  库存余 {inspectedProduct.stock}
-                </span>
+                <div className="flex shrink-0 items-center gap-2">
+                  {inspectedProduct.mainSupplier && (
+                    <button
+                      type="button"
+                      onClick={() => jumpToMasterSupplier(inspectedProduct.mainSupplier)}
+                      className="ios-press inline-flex items-center gap-1 rounded-full bg-[#007AFF]/10 px-3 py-1 text-[12px] font-semibold text-[#007AFF] hover:bg-[#007AFF]/18"
+                      title="点击前往基本资料查看该供应商详情"
+                    >
+                      <Building2 className="h-3.5 w-3.5" />
+                      {inspectedProduct.mainSupplier}
+                    </button>
+                  )}
+                  <span className="rounded-full bg-[#F2F2F7] px-3 py-1 text-[12px] font-semibold tabular-nums text-[#3A3A3C]">
+                    库存余 {inspectedProduct.stock}
+                  </span>
+                </div>
               </div>
 
               {/* Price Tiers + Bargain Input */}
@@ -290,21 +360,21 @@ export const RetailPage: React.FC = () => {
                 <div className="rounded-[12px] bg-[#F2F2F7] p-3">
                   <div className="text-[11px] text-[#8E8E93]">标准推荐散价</div>
                   <div className="mt-1 tabular-nums text-[19px] font-bold text-[#007AFF]">
-                    ¥{inspectedProduct.wholesaleLoosePrice.toFixed(2)}
+                    ¥{inspectedProduct.wholesaleLoosePrice.toFixed(1)}
                   </div>
                 </div>
 
                 <div className="rounded-[12px] bg-[#F2F2F7] p-3">
                   <div className="text-[11px] text-[#8E8E93]">整件参考价</div>
                   <div className="mt-1 tabular-nums text-[19px] font-bold text-[#1C1C1E]">
-                    ¥{inspectedProduct.wholesaleCasePrice.toFixed(2)}
+                    ¥{inspectedProduct.wholesaleCasePrice.toFixed(1)}
                   </div>
                 </div>
 
                 <div className="rounded-[12px] bg-[#F2F2F7] p-3">
-                  <div className="text-[11px] text-[#8E8E93]">最低成本底线</div>
+                  <div className="text-[11px] text-[#8E8E93]">最新进货价</div>
                   <div className="mt-1 tabular-nums text-[19px] font-bold text-[#FF9500]">
-                    ¥{inspectedProduct.costPrice.toFixed(2)}
+                    ¥{inspectedLatestPurchaseCost.toFixed(1)}
                   </div>
                 </div>
 
@@ -314,7 +384,7 @@ export const RetailPage: React.FC = () => {
                   </label>
                   <input
                     type="number"
-                    step="0.01"
+                    step="0.1"
                     min={0}
                     value={bargainPriceInput}
                     onChange={(e) => setBargainPriceInput(e.target.value)}
@@ -327,14 +397,14 @@ export const RetailPage: React.FC = () => {
                 {isBelowCost ? (
                   <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[#FF3B30]">
                     <AlertTriangle className="h-4 w-4" />
-                    注意：当前议价（¥{inspectedBargainNum.toFixed(2)}）低于成本底线（¥
-                    {inspectedProduct.costPrice.toFixed(2)}），将产生亏损
+                    注意：当前议价（¥{inspectedBargainNum.toFixed(1)}）低于最新进货价（¥
+                    {inspectedLatestPurchaseCost.toFixed(1)}），将产生亏损
                   </div>
                 ) : (
                   <div className="flex items-center gap-1.5 text-[12px] text-[#34C759]">
                     <CheckCircle2 className="h-4 w-4" />
                     预估单件毛利 ¥
-                    {(inspectedBargainNum - inspectedProduct.costPrice).toFixed(2)}
+                    {(inspectedBargainNum - inspectedLatestPurchaseCost).toFixed(1)}
                     （不改档案标准价）
                   </div>
                 )}
@@ -383,7 +453,7 @@ export const RetailPage: React.FC = () => {
                       {p.name}
                     </div>
                     <div className="tabular-nums text-[14px] font-bold text-[#007AFF]">
-                      ¥{p.wholesaleLoosePrice.toFixed(2)}
+                      ¥{p.wholesaleLoosePrice.toFixed(1)}
                     </div>
                   </button>
                 );
@@ -437,12 +507,12 @@ export const RetailPage: React.FC = () => {
                           {line.product.name}
                         </div>
                         <div className="text-[11.5px] text-[#8E8E93] tabular-nums">
-                          标准推荐价 ¥{line.product.wholesaleLoosePrice.toFixed(2)} · 成本底线 ¥
-                          {line.product.costPrice.toFixed(2)}
+                          标准推荐价 ¥{line.product.wholesaleLoosePrice.toFixed(1)} · 成本底线 ¥
+                          {line.product.costPrice.toFixed(1)}
                         </div>
                       </div>
                       <div className="tabular-nums text-[15px] font-bold text-[#1C1C1E]">
-                        ¥{(line.actualPrice * line.qty).toFixed(2)}
+                        ¥{(line.actualPrice * line.qty).toFixed(1)}
                       </div>
                     </div>
 
@@ -451,7 +521,7 @@ export const RetailPage: React.FC = () => {
                         <span className="text-[11.5px] text-[#8E8E93]">实售单价 ¥</span>
                         <input
                           type="number"
-                          step="0.01"
+                          step="0.1"
                           min={0}
                           value={line.actualPrice}
                           onChange={(e) =>
@@ -501,20 +571,20 @@ export const RetailPage: React.FC = () => {
             <div className="space-y-1 text-[12.5px]">
               <div className="flex justify-between text-[#8E8E93]">
                 <span>按标准价合计</span>
-                <span className="tabular-nums">¥{cartSummary.standardTotal.toFixed(2)}</span>
+                <span className="tabular-nums">¥{cartSummary.standardTotal.toFixed(1)}</span>
               </div>
               {cartSummary.bargainDiscount > 0 && (
                 <div className="flex justify-between text-[#FF9500]">
                   <span>本单议价让利</span>
                   <span className="tabular-nums">
-                    -¥{cartSummary.bargainDiscount.toFixed(2)}
+                    -¥{cartSummary.bargainDiscount.toFixed(1)}
                   </span>
                 </div>
               )}
               <div className="flex justify-between text-[#34C759]">
                 <span>本单实收毛利</span>
                 <span className="tabular-nums font-semibold">
-                  ¥{cartSummary.profit.toFixed(2)}
+                  ¥{cartSummary.profit.toFixed(1)}
                 </span>
               </div>
             </div>
@@ -522,7 +592,7 @@ export const RetailPage: React.FC = () => {
             <div className="flex items-baseline justify-between pt-1">
               <span className="text-[13px] font-medium text-[#8E8E93]">本单应收</span>
               <span className="tabular-nums text-[26px] font-bold text-[#1C1C1E]">
-                ¥{cartSummary.actualTotal.toFixed(2)}
+                ¥{cartSummary.actualTotal.toFixed(1)}
               </span>
             </div>
 

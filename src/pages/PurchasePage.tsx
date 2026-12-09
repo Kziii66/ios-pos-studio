@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
-  ClipboardList,
+  BellRing,
   FileCheck2,
   FileMinus2,
   History,
@@ -10,6 +10,8 @@ import {
 import { useApp } from '../store/AppContext';
 import type { BillLineItem, PurchaseDocType, PurchaseDocument } from '../types';
 import { DualGridBilling } from '../components/DualGridBilling';
+import { getTodayStr } from '../utils/dateHelper';
+import { parsePackSize } from '../utils/xlsxHelper';
 
 type PurchaseView = 'workbench' | 'hub' | 'history_price';
 
@@ -19,42 +21,56 @@ const DOC_TYPE_META: Record<PurchaseDocType, { title: string; prefix: string }> 
   return: { title: '采购退货单', prefix: 'CGTH' },
 };
 
+const ACTIVE_PURCHASE_TYPES: PurchaseDocType[] = ['inbound', 'return'];
+
 export const PurchasePage: React.FC = () => {
   const {
     products,
     suppliers,
     purchaseDocs,
+    pendingPurchasePreset,
+    setPendingPurchasePreset,
     savePurchaseDoc,
     updatePurchaseStatus,
     setActiveTab,
+    userRole,
   } = useApp();
 
   const [view, setView] = useState<PurchaseView>('workbench');
-  const [docType, setDocType] = useState<PurchaseDocType>('order');
-  const [editingDocId, setEditingDocId] = useState<string>(purchaseDocs[0]?.id ?? '');
+  const firstInbound = purchaseDocs.find((d) => d.docType !== 'order') ?? purchaseDocs[0];
+  const [docType, setDocType] = useState<PurchaseDocType>(
+    firstInbound?.docType === 'return' ? 'return' : 'inbound'
+  );
+  const [editingDocId, setEditingDocId] = useState<string>(firstInbound?.id ?? '');
 
   // Draft form state for the active document
-  const initialDoc = purchaseDocs[0];
+  const initialDoc = firstInbound;
   const [docNo, setDocNo] = useState(
-    initialDoc?.docNo ?? `CGDD${new Date().toISOString().slice(0, 10).replace(/-/g, '')}001`
+    initialDoc?.docNo ?? `CGJH${getTodayStr().replace(/-/g, '')}001`
   );
-  const [date, setDate] = useState(
-    initialDoc?.date ?? new Date().toISOString().slice(0, 10)
-  );
+  const [date, setDate] = useState(initialDoc?.date ?? getTodayStr());
   const [deliveryDate, setDeliveryDate] = useState(
-    initialDoc?.deliveryDate ?? new Date().toISOString().slice(0, 10)
+    initialDoc?.deliveryDate ?? getTodayStr()
   );
   const [supplierId, setSupplierId] = useState(
     initialDoc?.supplierId ?? suppliers[0]?.id ?? ''
   );
-  const [warehouse, setWarehouse] = useState(initialDoc?.warehouse ?? 'B区塑料玻璃仓');
+  const [warehouse, setWarehouse] = useState(initialDoc?.warehouse ?? '总仓');
   const [handler, setHandler] = useState(initialDoc?.handler ?? '陈采购');
   const [invoiceType, setInvoiceType] = useState(initialDoc?.invoiceType ?? '普通发票');
   const [remark, setRemark] = useState(initialDoc?.remark ?? '');
   const [items, setItems] = useState<BillLineItem[]>(initialDoc?.items ?? []);
+  const [settlementMode, setSettlementMode] = useState<'credit' | 'paid' | 'partial'>(
+    initialDoc?.settlementMode ?? 'credit'
+  );
+  const [paidAmountInput, setPaidAmountInput] = useState<number>(initialDoc?.paidAmount ?? 0);
+  const [usePrepaid, setUsePrepaid] = useState<boolean>(
+    (initialDoc?.prepaidUsed ?? 0) > 0
+  );
 
   const currentDocRecord = purchaseDocs.find((d) => d.id === editingDocId);
   const currentStatus = currentDocRecord?.status ?? 'draft';
+  const activeSupplier = suppliers.find((s) => s.id === supplierId);
 
   const loadDocument = (doc: PurchaseDocument) => {
     setEditingDocId(doc.id);
@@ -68,6 +84,9 @@ export const PurchasePage: React.FC = () => {
     setInvoiceType(doc.invoiceType);
     setRemark(doc.remark);
     setItems(doc.items);
+    setSettlementMode(doc.settlementMode ?? (doc.paidAmount >= doc.totalAmount ? 'paid' : doc.paidAmount > 0 ? 'partial' : 'credit'));
+    setPaidAmountInput(doc.paidAmount);
+    setUsePrepaid((doc.prepaidUsed ?? 0) > 0);
     setView('workbench');
   };
 
@@ -81,19 +100,94 @@ export const PurchasePage: React.FC = () => {
     setDate(today);
     setDeliveryDate(today);
     setSupplierId(suppliers[0]?.id ?? '');
-    setWarehouse('B区塑料玻璃仓');
+    setWarehouse('总仓');
     setHandler('陈采购');
     setInvoiceType('普通发票');
     setRemark('');
     setItems([]);
+    setSettlementMode('credit');
+    setPaidAmountInput(0);
+    setUsePrepaid(false);
     setView('workbench');
   };
+
+  useEffect(() => {
+    if (!pendingPurchasePreset) return;
+    const today = getTodayStr();
+    const seq = String(purchaseDocs.length + 1).padStart(3, '0');
+    const prod = products.find((p) => p.id === pendingPurchasePreset.productId);
+    setEditingDocId(`pd-${Date.now()}`);
+    setDocType('inbound');
+    setDocNo(`CGJH${today.replace(/-/g, '')}${seq}`);
+    setDate(today);
+    setDeliveryDate(today);
+    setSupplierId(pendingPurchasePreset.supplierId || suppliers[0]?.id || '');
+    setWarehouse('总仓');
+    setHandler('陈采购');
+    setInvoiceType('普通发票');
+    setRemark(pendingPurchasePreset.remark || '补录采购进货单');
+
+    if (prod) {
+      const packSize = parsePackSize(prod.packSpec);
+      const loosePrice = prod.latestLooseCost || prod.costPrice || 0;
+      const casePrice = prod.latestCaseCost || Number((loosePrice * packSize).toFixed(2));
+      const amount = Number(
+        (
+          pendingPurchasePreset.caseQty * casePrice +
+          pendingPurchasePreset.looseQty * loosePrice
+        ).toFixed(2)
+      );
+      setItems([
+        {
+          id: `line-${Date.now()}`,
+          productId: prod.id,
+          productCode: prod.productCode,
+          name: prod.name,
+          packSpec: prod.packSpec,
+          packSize,
+          model: prod.model,
+          barcode: prod.barcode,
+          caseQty: pendingPurchasePreset.caseQty,
+          looseQty: pendingPurchasePreset.looseQty,
+          casePrice,
+          loosePrice,
+          discount: 100,
+          discountAmount: 0,
+          discountedUnitPrice: casePrice,
+          amount,
+          origin: prod.storeCode || '茂名总仓',
+          commissionable: false,
+          stockQty: prod.stock,
+          availableStock: prod.availableStock,
+          costPrice: prod.costPrice,
+          batchNo: '',
+        },
+      ]);
+    } else {
+      setItems([]);
+    }
+
+    setView('workbench');
+    setPendingPurchasePreset(null);
+  }, [pendingPurchasePreset, products, purchaseDocs.length, setPendingPurchasePreset, suppliers]);
 
   const buildDocPayload = (): PurchaseDocument => {
     const sup = suppliers.find((s) => s.id === supplierId);
     const totalCases = items.reduce((s, i) => s + i.caseQty, 0);
     const totalLooseQty = items.reduce((s, i) => s + i.caseQty * i.packSize + i.looseQty, 0);
     const totalAmount = Number(items.reduce((s, i) => s + i.amount, 0).toFixed(2));
+    const availPrepay = activeSupplier?.prepaidBalance ?? 0;
+    const prepaidUsed =
+      docType === 'inbound' && usePrepaid ? Math.min(availPrepay, totalAmount) : 0;
+    const paidAmount =
+      settlementMode === 'paid'
+        ? Math.max(0, Number((totalAmount - prepaidUsed).toFixed(2)))
+        : settlementMode === 'credit'
+          ? 0
+          : Math.min(
+              Math.max(0, Number((totalAmount - prepaidUsed).toFixed(2))),
+              Math.max(0, paidAmountInput)
+            );
     return {
       id: editingDocId || `pd-${Date.now()}`,
       docType,
@@ -114,7 +208,9 @@ export const PurchasePage: React.FC = () => {
       totalCases,
       totalLooseQty,
       totalAmount,
-      paidAmount: currentDocRecord?.paidAmount ?? 0,
+      paidAmount,
+      prepaidUsed: Number(prepaidUsed.toFixed(2)),
+      settlementMode,
     };
   };
 
@@ -155,7 +251,7 @@ export const PurchasePage: React.FC = () => {
           </h1>
           {view === 'workbench' && (
             <div className="flex items-center rounded-[10px] bg-white p-0.5 border border-black/[0.07]">
-              {(['order', 'inbound', 'return'] as PurchaseDocType[]).map((t) => (
+              {ACTIVE_PURCHASE_TYPES.map((t) => (
                 <button
                   key={t}
                   type="button"
@@ -220,6 +316,15 @@ export const PurchasePage: React.FC = () => {
             maker="林晓"
             auditor={currentDocRecord?.auditor ?? ''}
             items={items}
+            settlementMode={settlementMode}
+            settledNowAmount={paidAmountInput}
+            availablePrepaid={docType === 'inbound' ? activeSupplier?.prepaidBalance ?? 0 : 0}
+            usePrepaid={usePrepaid}
+            onChangeSettlement={(patch) => {
+              if (patch.settlementMode !== undefined) setSettlementMode(patch.settlementMode);
+              if (patch.settledNowAmount !== undefined) setPaidAmountInput(patch.settledNowAmount);
+              if (patch.usePrepaid !== undefined) setUsePrepaid(patch.usePrepaid);
+            }}
             onChangeHeader={(patch) => {
               if (patch.date !== undefined) setDate(patch.date);
               if (patch.deliveryDate !== undefined) setDeliveryDate(patch.deliveryDate);
@@ -247,11 +352,11 @@ export const PurchasePage: React.FC = () => {
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
             {[
               {
-                label: '采购订货单',
-                desc: '向厂家下订',
-                icon: ClipboardList,
+                label: userRole === 'manager' ? '订货确认' : '订货提醒',
+                desc: userRole === 'manager' ? '审批确认 · 超期预警' : '缺货提报 · 催单',
+                icon: BellRing,
                 color: 'bg-[#007AFF]/12 text-[#007AFF]',
-                action: () => createNewDocument('order'),
+                action: () => setActiveTab('order_workflow'),
               },
               {
                 label: '采购进货单',

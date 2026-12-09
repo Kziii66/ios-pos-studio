@@ -20,6 +20,8 @@ import type {
 } from '../types';
 import { exportBillToXlsx, parsePackSize } from '../utils/xlsxHelper';
 import { playScanBeep, playSuccessChime } from '../utils/sound';
+import { IosDateInput } from './IosDateInput';
+import { SearchableSelect } from './SearchableSelect';
 
 export interface BillingPartner {
   id: string;
@@ -44,7 +46,17 @@ export interface DualGridBillingProps {
   remark: string;
   maker: string;
   auditor: string;
+  wmsLocked?: boolean;
   items: BillLineItem[];
+  settlementMode?: 'credit' | 'paid' | 'partial';
+  settledNowAmount?: number;
+  availablePrepaid?: number;
+  usePrepaid?: boolean;
+  onChangeSettlement?: (patch: {
+    settlementMode?: 'credit' | 'paid' | 'partial';
+    settledNowAmount?: number;
+    usePrepaid?: boolean;
+  }) => void;
   onChangeHeader: (patch: {
     date?: string;
     deliveryDate?: string;
@@ -143,7 +155,13 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
   remark,
   maker,
   auditor,
+  wmsLocked = false,
   items,
+  settlementMode = 'credit',
+  settledNowAmount = 0,
+  availablePrepaid = 0,
+  usePrepaid = false,
+  onChangeSettlement,
   onChangeHeader,
   onChangeItems,
   onNewDoc,
@@ -157,7 +175,7 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
   const [barcodeInput, setBarcodeInput] = useState('');
   const [keyword, setKeyword] = useState('');
 
-  const isLocked = status === 'completed' || status === 'voided';
+  const isLocked = status === 'completed' || status === 'voided' || wmsLocked;
   const currentPartner = partners.find((p) => p.id === partnerId);
 
   const customerPriceMap = useMemo(() => {
@@ -318,6 +336,11 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
         </div>
 
         <div className="flex items-center gap-2">
+          {wmsLocked && (
+            <span className="rounded-full bg-[#FF9500]/15 px-2.5 py-1 text-[11.5px] font-semibold text-[#C97000]">
+              已送单锁定 · 仓储作业中
+            </span>
+          )}
           <span
             className={`rounded-full px-2.5 py-1 text-[11.5px] font-semibold ${STATUS_BADGE[status].cls}`}
           >
@@ -362,12 +385,10 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
 
         <div className="flex items-center gap-2">
           <span className="w-12 shrink-0 text-[#8E8E93]">日期</span>
-          <input
-            type="date"
-            disabled={isLocked}
+          <IosDateInput
             value={date}
-            onChange={(e) => onChangeHeader({ date: e.target.value })}
-            className="flex-1 rounded-[8px] border border-black/10 bg-white px-2 py-1 text-[12px] tabular-nums outline-none focus:border-[#007AFF]"
+            onChange={(val) => !isLocked && onChangeHeader({ date: val })}
+            className={`flex-1 py-1 text-[12px] ${isLocked ? 'pointer-events-none opacity-60' : ''}`}
           />
         </div>
 
@@ -375,18 +396,18 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
           <span className="w-14 shrink-0 text-[#8E8E93]">
             {mode === 'purchase' ? '供应商' : '批发客户'}
           </span>
-          <select
+          <SearchableSelect
             disabled={isLocked}
             value={partnerId}
-            onChange={(e) => onChangeHeader({ partnerId: e.target.value })}
-            className="flex-1 rounded-[8px] border border-black/10 bg-white px-2.5 py-1 text-[12.5px] font-medium outline-none focus:border-[#007AFF]"
-          >
-            {partners.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
-          </select>
+            onChange={(id) => onChangeHeader({ partnerId: id })}
+            options={partners.map((p) => ({
+              id: p.id,
+              label: p.name,
+              badge: p.debt > 0 ? `欠 ¥${p.debt.toFixed(0)}` : undefined,
+            }))}
+            placeholder={mode === 'purchase' ? '搜索供应商名称...' : '搜索客户名称...'}
+            className="flex-1"
+          />
           <span className="shrink-0 rounded-[8px] bg-[#FF3B30]/10 px-2 py-1 text-[11.5px] font-semibold tabular-nums text-[#FF3B30]">
             欠款 ¥{(currentPartner?.debt ?? 0).toFixed(2)}
           </span>
@@ -421,12 +442,10 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
 
         <div className="flex items-center gap-2">
           <span className="w-12 shrink-0 text-[#8E8E93]">交期</span>
-          <input
-            type="date"
-            disabled={isLocked}
+          <IosDateInput
             value={deliveryDate}
-            onChange={(e) => onChangeHeader({ deliveryDate: e.target.value })}
-            className="flex-1 rounded-[8px] border border-black/10 bg-white px-2 py-1 text-[12px] tabular-nums outline-none"
+            onChange={(val) => !isLocked && onChangeHeader({ deliveryDate: val })}
+            className={`flex-1 py-1 text-[12px] ${isLocked ? 'pointer-events-none opacity-60' : ''}`}
           />
         </div>
 
@@ -457,6 +476,111 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
             className="flex-1 rounded-[8px] border border-black/10 bg-white px-2.5 py-1 text-[12px] outline-none focus:border-[#007AFF]"
           />
         </div>
+
+        {/* Compact Credit / Settlement Bar */}
+        {onChangeSettlement && (() => {
+          const totalAmt = Number(items.reduce((s, i) => s + i.amount, 0).toFixed(2));
+          const prepayUsed =
+            mode === 'purchase' && usePrepaid
+              ? Math.min(availablePrepaid, totalAmt)
+              : 0;
+          const effectivePaidNow =
+            settlementMode === 'paid'
+              ? Math.max(0, Number((totalAmt - prepayUsed).toFixed(2)))
+              : settlementMode === 'credit'
+                ? 0
+                : Math.min(
+                    Math.max(0, Number((totalAmt - prepayUsed).toFixed(2))),
+                    Math.max(0, settledNowAmount)
+                  );
+          const creditRemaining = Math.max(
+            0,
+            Number((totalAmt - prepayUsed - effectivePaidNow).toFixed(2))
+          );
+          return (
+            <div className="col-span-2 md:col-span-3 xl:col-span-4 flex flex-wrap items-center justify-between gap-2.5 border-t border-black/[0.06] pt-2 text-[12px]">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-medium text-[#8E8E93]">货款结算</span>
+                <div className="flex items-center rounded-[8px] bg-[#F2F2F7] p-0.5">
+                  {(
+                    [
+                      { id: 'credit', label: '全额赊账' },
+                      { id: 'partial', label: mode === 'purchase' ? '部分实付' : '部分实收' },
+                      { id: 'paid', label: '全额现结' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      disabled={isLocked}
+                      onClick={() => onChangeSettlement({ settlementMode: opt.id })}
+                      className={`rounded-[6px] px-2.5 py-1 font-medium transition-all ${
+                        settlementMode === opt.id
+                          ? 'bg-white text-[#007AFF] shadow-2xs font-semibold'
+                          : 'text-[#636366] hover:text-[#1C1C1E]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                {settlementMode === 'partial' && (
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[#8E8E93]">
+                      {mode === 'purchase' ? '本次实付 ¥' : '本次实收 ¥'}
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      disabled={isLocked}
+                      value={settledNowAmount}
+                      onChange={(e) =>
+                        onChangeSettlement({
+                          settledNowAmount: Math.max(0, Number(e.target.value) || 0),
+                        })
+                      }
+                      className="h-7 w-24 rounded-[7px] border border-black/15 bg-white px-2 text-right font-semibold tabular-nums outline-none focus:border-[#007AFF]"
+                    />
+                  </div>
+                )}
+
+                {mode === 'purchase' && availablePrepaid > 0 && (
+                  <label className="flex items-center gap-1.5 cursor-pointer rounded-[8px] bg-[#5856D6]/10 px-2.5 py-1 text-[#5856D6] font-medium">
+                    <input
+                      type="checkbox"
+                      disabled={isLocked}
+                      checked={usePrepaid}
+                      onChange={(e) =>
+                        onChangeSettlement({ usePrepaid: e.target.checked })
+                      }
+                      className="h-3.5 w-3.5 accent-[#5856D6]"
+                    />
+                    <span>抵扣预付款 (可用 ¥{availablePrepaid.toFixed(2)})</span>
+                  </label>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 tabular-nums">
+                {prepayUsed > 0 && (
+                  <span className="rounded-full bg-[#5856D6]/10 px-2.5 py-0.5 text-[11px] font-semibold text-[#5856D6]">
+                    预付抵扣 ¥{prepayUsed.toFixed(2)}
+                  </span>
+                )}
+                {creditRemaining > 0 ? (
+                  <span className="rounded-full bg-[#FF9500]/15 px-2.5 py-0.5 text-[11.5px] font-semibold text-[#C97000]">
+                    本单赊账挂账 ¥{creditRemaining.toFixed(2)}
+                  </span>
+                ) : (
+                  <span className="rounded-full bg-[#34C759]/15 px-2.5 py-0.5 text-[11.5px] font-semibold text-[#248A3D]">
+                    本单已结清
+                  </span>
+                )}
+              </div>
+            </div>
+          );
+        })()}
       </div>
 
       {/* UPPER PANEL: Product Picker Table (Exact Company Columns) */}

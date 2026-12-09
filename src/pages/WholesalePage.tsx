@@ -72,6 +72,17 @@ export const WholesalePage: React.FC = () => {
   const [payOption, setPayOption] = useState('挂账月结');
   const [remark, setRemark] = useState(initialDoc?.remark ?? '');
   const [items, setItems] = useState<BillLineItem[]>(initialDoc?.items ?? []);
+  const [settlementMode, setSettlementMode] = useState<'credit' | 'paid' | 'partial'>(
+    initialDoc?.settlementMode ??
+      (initialDoc && initialDoc.receivedAmount >= initialDoc.totalAmount
+        ? 'paid'
+        : initialDoc && initialDoc.receivedAmount > 0
+          ? 'partial'
+          : 'credit')
+  );
+  const [receivedAmountInput, setReceivedAmountInput] = useState<number>(
+    initialDoc?.receivedAmount ?? 0
+  );
 
   const currentDocRecord = salesDocs.find((d) => d.id === editingDocId);
   const currentStatus = currentDocRecord?.status ?? 'draft';
@@ -88,6 +99,15 @@ export const WholesalePage: React.FC = () => {
     setHandler(doc.handler);
     setRemark(doc.remark);
     setItems(doc.items);
+    setSettlementMode(
+      doc.settlementMode ??
+        (doc.receivedAmount >= doc.totalAmount
+          ? 'paid'
+          : doc.receivedAmount > 0
+            ? 'partial'
+            : 'credit')
+    );
+    setReceivedAmountInput(doc.receivedAmount);
     setView('workbench');
   };
 
@@ -106,6 +126,8 @@ export const WholesalePage: React.FC = () => {
     setPayOption('挂账月结');
     setRemark('');
     setItems([]);
+    setSettlementMode('credit');
+    setReceivedAmountInput(0);
     setView('workbench');
   };
 
@@ -119,7 +141,12 @@ export const WholesalePage: React.FC = () => {
         .reduce((s, i) => s + (i.caseQty * i.packSize + i.looseQty) * i.costPrice, 0)
         .toFixed(2)
     );
-    const isSettledNow = payOption !== '挂账月结';
+    const receivedAmount =
+      settlementMode === 'paid'
+        ? totalAmount
+        : settlementMode === 'credit'
+          ? 0
+          : Math.min(totalAmount, Math.max(0, receivedAmountInput));
     return {
       id: editingDocId || `sd-${Date.now()}`,
       docType,
@@ -141,8 +168,9 @@ export const WholesalePage: React.FC = () => {
       totalAmount,
       totalCost,
       profit: Number((totalAmount - totalCost).toFixed(2)),
-      receivedAmount: isSettledNow ? totalAmount : 0,
+      receivedAmount,
       paymentMethod: PAY_LABEL_TO_METHOD[payOption] ?? 'transfer',
+      settlementMode,
     };
   };
 
@@ -298,15 +326,31 @@ export const WholesalePage: React.FC = () => {
             remark={remark}
             maker="林晓"
             auditor={currentDocRecord?.auditor ?? ''}
+            wmsLocked={Boolean(currentDocRecord?.wmsSent)}
             items={items}
+            settlementMode={settlementMode}
+            settledNowAmount={receivedAmountInput}
+            onChangeSettlement={(patch) => {
+              if (patch.settlementMode !== undefined) {
+                setSettlementMode(patch.settlementMode);
+                if (patch.settlementMode === 'credit') setPayOption('挂账月结');
+                else if (payOption === '挂账月结') setPayOption('对公转账');
+              }
+              if (patch.settledNowAmount !== undefined)
+                setReceivedAmountInput(patch.settledNowAmount);
+            }}
             onChangeHeader={(patch) => {
               if (patch.date !== undefined) setDate(patch.date);
               if (patch.deliveryDate !== undefined) setDeliveryDate(patch.deliveryDate);
               if (patch.partnerId !== undefined) setCustomerId(patch.partnerId);
               if (patch.warehouse !== undefined) setWarehouse(patch.warehouse);
               if (patch.handler !== undefined) setHandler(patch.handler);
-              if (patch.invoiceOrPayValue !== undefined)
+              if (patch.invoiceOrPayValue !== undefined) {
                 setPayOption(patch.invoiceOrPayValue);
+                setSettlementMode(
+                  patch.invoiceOrPayValue === '挂账月结' ? 'credit' : 'paid'
+                );
+              }
               if (patch.remark !== undefined) setRemark(patch.remark);
             }}
             onChangeItems={setItems}

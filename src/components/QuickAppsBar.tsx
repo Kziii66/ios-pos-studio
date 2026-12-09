@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   ArrowUpDown,
   ClipboardCheck,
@@ -6,6 +6,9 @@ import {
   MinusCircle,
   PackagePlus,
   PlusCircle,
+  Printer,
+  QrCode,
+  RotateCcw,
   Search,
   Settings2,
   ShoppingBag,
@@ -15,6 +18,12 @@ import {
 } from 'lucide-react';
 import { useApp, type QuickAppId } from '../store/AppContext';
 import { IosModal } from './IosModal';
+import {
+  getReceiptSettings,
+  saveReceiptPaperWidth,
+  saveReceiptQr,
+  type ReceiptPaperWidth,
+} from './RetailReceiptModal';
 
 interface QuickAppMeta {
   id: QuickAppId;
@@ -35,8 +44,43 @@ export const ALL_QUICK_APPS: QuickAppMeta[] = [
 ];
 
 export const QuickAppsBar: React.FC = () => {
-  const { pinnedQuickApps, triggerQuickApp, toggleQuickApp } = useApp();
+  const { pinnedQuickApps, triggerQuickApp, toggleQuickApp, userRole, showToast } = useApp();
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [paperWidth, setPaperWidth] = useState<ReceiptPaperWidth>(
+    () => getReceiptSettings().paperWidth
+  );
+  const [qrDataUrl, setQrDataUrl] = useState<string | null>(
+    () => getReceiptSettings().qrDataUrl
+  );
+  const qrInputRef = useRef<HTMLInputElement>(null);
+
+  const handlePaperChange = (w: ReceiptPaperWidth) => {
+    setPaperWidth(w);
+    saveReceiptPaperWidth(w);
+    showToast(`零售小票纸宽已设为 ${w}`);
+  };
+
+  const handleQrUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const url = typeof reader.result === 'string' ? reader.result : null;
+      if (url) {
+        setQrDataUrl(url);
+        saveReceiptQr(url);
+        showToast('小票微信二维码已更新');
+      }
+    };
+    reader.readAsDataURL(file);
+    e.target.value = '';
+  };
+
+  const handleQrReset = () => {
+    setQrDataUrl(null);
+    saveReceiptQr(null);
+    showToast('已恢复默认小票二维码', 'info');
+  };
 
   const pinnedItems = ALL_QUICK_APPS.filter((a) => pinnedQuickApps.includes(a.id));
   const unpinnedItems = ALL_QUICK_APPS.filter((a) => !pinnedQuickApps.includes(a.id));
@@ -71,24 +115,26 @@ export const QuickAppsBar: React.FC = () => {
           )}
         </div>
 
-        {/* Admin Quick Apps Settings Trigger */}
-        <button
-          type="button"
-          onClick={() => setSettingsOpen(true)}
-          className="ios-press flex shrink-0 items-center gap-1.5 rounded-full bg-[#007AFF]/10 px-3 py-1 text-[12px] font-semibold text-[#007AFF] hover:bg-[#007AFF]/18"
-          title="管理员常用应用配置"
-        >
-          <Settings2 className="h-3.5 w-3.5" />
-          常用应用设置
-        </button>
+        {/* Admin Quick Apps Settings Trigger (Manager Only) */}
+        {userRole === 'manager' && (
+          <button
+            type="button"
+            onClick={() => setSettingsOpen(true)}
+            className="ios-press flex shrink-0 items-center gap-1.5 rounded-full bg-[#007AFF]/10 px-3 py-1 text-[12px] font-semibold text-[#007AFF] hover:bg-[#007AFF]/18"
+            title="管理员常用应用配置"
+          >
+            <Settings2 className="h-3.5 w-3.5" />
+            常用应用与打印设置
+          </button>
+        )}
       </div>
 
       {/* Quick Apps Settings Modal (iOS-ified version of the uploaded screenshot) */}
       <IosModal
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
-        title="常用应用设置"
-        subtitle="管理员配置：用 - 移除或 + 添加顶部快捷功能入口"
+        title="常用应用与小票打印设置"
+        subtitle="管理员统一配置：快捷入口与零售小票热敏纸/二维码"
         maxWidth="max-w-md"
       >
         <div className="space-y-5">
@@ -174,6 +220,78 @@ export const QuickAppsBar: React.FC = () => {
                   );
                 })
               )}
+            </div>
+          </div>
+
+          {/* Section 3: Thermal Receipt Printing Settings */}
+          <div className="border-t border-black/[0.06] pt-4">
+            <div className="mb-2 flex items-center gap-1.5 text-[12px] font-semibold text-[#8E8E93]">
+              <Printer className="h-3.5 w-3.5 text-[#007AFF]" />
+              零售小票打印设置（成交后自动按此打印）
+            </div>
+            <div className="space-y-3 rounded-[14px] border border-black/[0.06] bg-white p-3.5 text-[13px]">
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-[#1C1C1E]">热敏纸规格</span>
+                <div className="flex items-center rounded-[9px] bg-[#F2F2F7] p-0.5 text-[12px]">
+                  {(['80mm', '58mm'] as const).map((w) => (
+                    <button
+                      key={w}
+                      type="button"
+                      onClick={() => handlePaperChange(w)}
+                      className={`rounded-[7px] px-3 py-1 font-semibold transition-all ${
+                        paperWidth === w
+                          ? 'bg-white text-[#1C1C1E] shadow-2xs'
+                          : 'text-[#8E8E93] hover:text-[#1C1C1E]'
+                      }`}
+                    >
+                      {w}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 border-t border-black/[0.05] pt-2.5">
+                <div>
+                  <div className="font-medium text-[#1C1C1E]">小票微信二维码</div>
+                  <div className="text-[11px] text-[#8E8E93]">
+                    {qrDataUrl ? '已使用自定义微信二维码' : '当前使用默认示例二维码'}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    ref={qrInputRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={handleQrUpload}
+                  />
+                  {qrDataUrl && (
+                    <img
+                      src={qrDataUrl}
+                      alt="微信二维码"
+                      className="h-8 w-8 rounded border border-black/10 object-contain"
+                    />
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => qrInputRef.current?.click()}
+                    className="ios-press flex items-center gap-1 rounded-[8px] bg-[#007AFF]/10 px-2.5 py-1.5 text-[12px] font-semibold text-[#007AFF]"
+                  >
+                    <QrCode className="h-3.5 w-3.5" />
+                    上传二维码
+                  </button>
+                  {qrDataUrl && (
+                    <button
+                      type="button"
+                      onClick={handleQrReset}
+                      className="ios-press rounded-[8px] bg-[#F2F2F7] p-1.5 text-[#8E8E93] hover:text-[#1C1C1E]"
+                      title="恢复默认二维码"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
             </div>
           </div>
 

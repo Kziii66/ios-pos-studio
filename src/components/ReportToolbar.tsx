@@ -1,6 +1,7 @@
 import React from 'react';
 import { ArrowDown, ArrowUp, ArrowUpDown, Download, Search } from 'lucide-react';
 import { getPresetDates, type DatePreset } from '../utils/reportHelper';
+import { IosDateInput } from './IosDateInput';
 
 interface ReportToolbarProps {
   preset: DatePreset;
@@ -60,18 +61,18 @@ export const ReportToolbar: React.FC<ReportToolbarProps> = ({
 
         {/* Custom Date Range */}
         <div className="flex items-center gap-1.5 text-[12px]">
-          <input
-            type="date"
+          <IosDateInput
             value={startDate}
-            onChange={(e) => onChangeDate('custom', e.target.value, endDate)}
-            className="h-8 rounded-[9px] border border-black/10 bg-white px-2 tabular-nums outline-none focus:border-[#007AFF]"
+            onChange={(val) => onChangeDate('custom', val, endDate)}
+            allowClear
+            className="h-8 w-[124px]"
           />
           <span className="text-[#8E8E93]">至</span>
-          <input
-            type="date"
+          <IosDateInput
             value={endDate}
-            onChange={(e) => onChangeDate('custom', startDate, e.target.value)}
-            className="h-8 rounded-[9px] border border-black/10 bg-white px-2 tabular-nums outline-none focus:border-[#007AFF]"
+            onChange={(val) => onChangeDate('custom', startDate, val)}
+            allowClear
+            className="h-8 w-[124px]"
           />
         </div>
 
