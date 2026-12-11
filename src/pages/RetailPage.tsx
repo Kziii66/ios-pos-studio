@@ -356,7 +356,7 @@ export const RetailPage: React.FC = () => {
               </div>
 
               {/* Price Tiers + Bargain Input */}
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <div className="rounded-[12px] bg-[#F2F2F7] p-3">
                   <div className="text-[11px] text-[#8E8E93]">标准推荐散价</div>
                   <div className="mt-1 tabular-nums text-[19px] font-bold text-[#007AFF]">
@@ -365,14 +365,7 @@ export const RetailPage: React.FC = () => {
                 </div>
 
                 <div className="rounded-[12px] bg-[#F2F2F7] p-3">
-                  <div className="text-[11px] text-[#8E8E93]">整件参考价</div>
-                  <div className="mt-1 tabular-nums text-[19px] font-bold text-[#1C1C1E]">
-                    ¥{inspectedProduct.wholesaleCasePrice.toFixed(1)}
-                  </div>
-                </div>
-
-                <div className="rounded-[12px] bg-[#F2F2F7] p-3">
-                  <div className="text-[11px] text-[#8E8E93]">最新进货价</div>
+                  <div className="text-[11px] text-[#8E8E93]">价格1</div>
                   <div className="mt-1 tabular-nums text-[19px] font-bold text-[#FF9500]">
                     ¥{inspectedLatestPurchaseCost.toFixed(1)}
                   </div>
@@ -397,7 +390,7 @@ export const RetailPage: React.FC = () => {
                 {isBelowCost ? (
                   <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[#FF3B30]">
                     <AlertTriangle className="h-4 w-4" />
-                    注意：当前议价（¥{inspectedBargainNum.toFixed(1)}）低于最新进货价（¥
+                    注意：当前议价（¥{inspectedBargainNum.toFixed(1)}）低于价格1（¥
                     {inspectedLatestPurchaseCost.toFixed(1)}），将产生亏损
                   </div>
                 ) : (

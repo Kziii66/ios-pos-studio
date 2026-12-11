@@ -1,15 +1,17 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   BellRing,
   FileCheck2,
   FileMinus2,
   History,
   ListChecks,
+  Search,
   Wallet,
 } from 'lucide-react';
 import { useApp } from '../store/AppContext';
 import type { BillLineItem, PurchaseDocType, PurchaseDocument } from '../types';
 import { DualGridBilling } from '../components/DualGridBilling';
+import { SearchableSelect } from '../components/SearchableSelect';
 import { getTodayStr } from '../utils/dateHelper';
 import { parsePackSize } from '../utils/xlsxHelper';
 
@@ -67,6 +69,21 @@ export const PurchasePage: React.FC = () => {
   const [usePrepaid, setUsePrepaid] = useState<boolean>(
     (initialDoc?.prepaidUsed ?? 0) > 0
   );
+  const [hubDocNoQuery, setHubDocNoQuery] = useState('');
+  const [hubSupplierFilter, setHubSupplierFilter] = useState('all');
+
+  const filteredPurchaseDocs = useMemo(() => {
+    const q = hubDocNoQuery.trim().toLowerCase();
+    return purchaseDocs.filter((doc) => {
+      const matchDocNo =
+        !q ||
+        doc.docNo.toLowerCase().includes(q) ||
+        doc.supplierName.toLowerCase().includes(q);
+      const matchSup =
+        hubSupplierFilter === 'all' || doc.supplierId === hubSupplierFilter;
+      return matchDocNo && matchSup;
+    });
+  }, [purchaseDocs, hubDocNoQuery, hubSupplierFilter]);
 
   const currentDocRecord = purchaseDocs.find((d) => d.id === editingDocId);
   const currentStatus = currentDocRecord?.status ?? 'draft';
@@ -420,8 +437,40 @@ export const PurchasePage: React.FC = () => {
 
           {/* Purchase Documents Table */}
           <div className="ios-card flex min-h-0 flex-1 flex-col overflow-hidden">
-            <div className="border-b border-black/[0.06] px-5 py-3.5 text-[14px] font-semibold">
-              近期进货单据（点击单号可在开单工作台打开）
+            <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-black/[0.06] px-5 py-3">
+              <div className="text-[14px] font-semibold">
+                近期进货单据 ({filteredPurchaseDocs.length})
+                <span className="ml-2 text-[11.5px] font-normal text-[#8E8E93]">
+                  点击单号可在开单工作台打开
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative w-48">
+                  <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[#8E8E93]" />
+                  <input
+                    type="text"
+                    value={hubDocNoQuery}
+                    onChange={(e) => setHubDocNoQuery(e.target.value)}
+                    placeholder="搜索单号..."
+                    className="h-8 w-full rounded-[8px] border border-black/10 bg-white pr-2.5 pl-8 text-[12.5px] tabular-nums outline-none focus:border-[#007AFF]"
+                  />
+                </div>
+                <SearchableSelect
+                  value={hubSupplierFilter}
+                  onChange={setHubSupplierFilter}
+                  options={[
+                    { id: 'all', label: '全部供应商' },
+                    ...suppliers.map((s) => ({
+                      id: s.id,
+                      label: s.name,
+                      sublabel: s.category,
+                    })),
+                  ]}
+                  placeholder="搜索供应商..."
+                  className="w-48"
+                />
+              </div>
             </div>
             <div className="flex-1 overflow-auto">
               <table className="w-full text-left text-[13px] whitespace-nowrap">
@@ -439,7 +488,7 @@ export const PurchasePage: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-black/[0.05]">
-                  {purchaseDocs.map((doc) => (
+                  {filteredPurchaseDocs.map((doc) => (
                     <tr key={doc.id} className="hover:bg-[#F9F9FB]">
                       <td className="px-5 py-3 font-medium">
                         {DOC_TYPE_META[doc.docType].title}

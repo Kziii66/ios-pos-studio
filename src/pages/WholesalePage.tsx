@@ -16,10 +16,12 @@ import { parsePackSize } from '../utils/xlsxHelper';
 type WholesaleView = 'workbench' | 'docs' | 'customers' | 'history_price';
 
 const DOC_TYPE_META: Record<SalesDocType, { title: string; prefix: string }> = {
-  outbound: { title: '批发销售单', prefix: 'PFXS' },
+  outbound: { title: '销售出仓单', prefix: 'PFXS' },
   order: { title: '批发订货单', prefix: 'PFDD' },
   return: { title: '销售退货单', prefix: 'XSTH' },
 };
+
+const ACTIVE_SALES_TYPES: SalesDocType[] = ['outbound', 'return'];
 
 const PAY_LABEL_TO_METHOD: Record<string, PaymentMethod> = {
   挂账月结: 'transfer',
@@ -236,7 +238,7 @@ export const WholesalePage: React.FC = () => {
           </h1>
           {view === 'workbench' && (
             <div className="flex items-center rounded-[10px] bg-white p-0.5 border border-black/[0.07]">
-              {(['outbound', 'order', 'return'] as SalesDocType[]).map((t) => (
+              {ACTIVE_SALES_TYPES.map((t) => (
                 <button
                   key={t}
                   type="button"

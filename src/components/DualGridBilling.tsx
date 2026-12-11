@@ -75,13 +75,15 @@ export interface DualGridBillingProps {
 }
 
 export function recalcLine(item: BillLineItem): BillLineItem {
-  const gross = item.caseQty * item.casePrice + item.looseQty * item.loosePrice;
+  const totalUnits = item.caseQty * item.packSize + item.looseQty;
+  const gross = totalUnits * item.loosePrice;
   const rate = Math.min(100, Math.max(0, item.discount)) / 100;
   const amount = Number((gross * rate).toFixed(2));
   const discountAmount = Number((gross - amount).toFixed(2));
-  const discountedUnitPrice = Number((item.casePrice * rate).toFixed(2));
+  const discountedUnitPrice = Number((item.loosePrice * rate).toFixed(2));
   return {
     ...item,
+    casePrice: Number((item.loosePrice * item.packSize).toFixed(2)),
     amount,
     discountAmount,
     discountedUnitPrice,
@@ -633,17 +635,13 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
                 <th className="px-3 py-2 font-medium">名称</th>
                 <th className="px-3 py-2 font-medium">包装规格</th>
                 <th className="px-3 py-2 font-medium text-right">
-                  {mode === 'purchase' ? '件最新进价' : '批发件价'}
-                </th>
-                <th className="px-3 py-2 font-medium text-right">
-                  {mode === 'purchase' ? '散最新进价' : '批发散价'}
+                  {mode === 'purchase' ? '最新进价' : '批发单价'}
                 </th>
                 <th className="px-3 py-2 font-medium">型号</th>
                 <th className="px-3 py-2 font-medium text-right">库存数</th>
                 <th className="px-3 py-2 font-medium text-right">可用库存</th>
                 <th className="px-3 py-2 font-medium">店内码(T21)</th>
-                <th className="px-3 py-2 font-medium text-right">厂价(件)</th>
-                <th className="px-3 py-2 font-medium text-right">上次件价</th>
+                <th className="px-3 py-2 font-medium text-right">上次单价</th>
                 <th className="px-3 py-2 font-medium">上次日期</th>
                 <th className="px-3 py-2 font-medium">默认仓库</th>
                 <th className="px-3 py-2 font-medium">主供应商</th>
@@ -654,10 +652,6 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
               {filteredProducts.map((p) => {
                 const picked = items.some((i) => i.productId === p.id);
                 const histPrice = mode === 'wholesale' ? customerPriceMap.get(p.id) : undefined;
-                const displayCasePrice =
-                  mode === 'purchase'
-                    ? p.latestCaseCost
-                    : histPrice?.casePrice ?? p.wholesaleCasePrice;
                 const displayLoosePrice =
                   mode === 'purchase'
                     ? p.latestLooseCost
@@ -690,9 +684,6 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
                           上次价
                         </span>
                       )}
-                      ¥{displayCasePrice.toFixed(2)}
-                    </td>
-                    <td className="px-3 py-2 text-right tabular-nums text-[#3A3A3C]">
                       ¥{displayLoosePrice.toFixed(2)}
                     </td>
                     <td className="px-3 py-2 text-[#8E8E93]">{p.model || '—'}</td>
@@ -710,10 +701,7 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
                       {p.storeCode || '—'}
                     </td>
                     <td className="px-3 py-2 text-right tabular-nums text-[#8E8E93]">
-                      ¥{p.factoryCasePrice.toFixed(2)}
-                    </td>
-                    <td className="px-3 py-2 text-right tabular-nums text-[#8E8E93]">
-                      ¥{p.lastCasePrice.toFixed(2)}
+                      ¥{p.lastLoosePrice.toFixed(2)}
                     </td>
                     <td className="px-3 py-2 tabular-nums text-[#8E8E93]">
                       {p.lastDate}
@@ -737,7 +725,7 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
               {docTitle}明细 ({items.length} 行)
             </span>
             <span className="text-[11px] text-[#8E8E93]">
-              支持直接修改件数、散数、件价、散价与折扣，金额实时核算
+              支持直接修改件数、散数、单价与折扣，金额实时核算
             </span>
           </div>
         </div>
@@ -762,12 +750,13 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
                   <th className="px-3 py-2 font-medium">型号</th>
                   <th className="px-3 py-2 font-medium text-right">数量(件)</th>
                   <th className="px-3 py-2 font-medium text-right">散数</th>
-                  <th className="px-3 py-2 font-medium text-right">件价(¥)</th>
-                  <th className="px-3 py-2 font-medium text-right">散价(¥)</th>
+                  <th className="px-3 py-2 font-medium text-right">
+                    {mode === 'purchase' ? '进货价格(¥)' : '单价(¥)'}
+                  </th>
                   <th className="px-3 py-2 font-medium text-right">折扣(%)</th>
                   <th className="px-3 py-2 font-medium text-right">金额(¥)</th>
                   <th className="px-3 py-2 font-medium text-right">优惠金额</th>
-                  <th className="px-3 py-2 font-medium text-right">优惠后件价</th>
+                  <th className="px-3 py-2 font-medium text-right">折后单价</th>
                   <th className="px-3 py-2 font-medium text-right">库存量</th>
                   <th className="px-3 py-2 font-medium text-right">成本价</th>
                   <th className="px-3 py-2 font-medium">批次</th>
@@ -814,23 +803,11 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
                         type="number"
                         step="0.01"
                         disabled={isLocked}
-                        value={line.casePrice}
-                        onChange={(e) =>
-                          updateLine(line.id, { casePrice: Math.max(0, Number(e.target.value) || 0) })
-                        }
-                        className="w-20 rounded-[7px] border border-black/10 bg-[#F9F9FB] px-2 py-1 text-right tabular-nums outline-none focus:border-[#007AFF] focus:bg-white"
-                      />
-                    </td>
-                    <td className="px-2 py-1.5 text-right">
-                      <input
-                        type="number"
-                        step="0.01"
-                        disabled={isLocked}
                         value={line.loosePrice}
                         onChange={(e) =>
                           updateLine(line.id, { loosePrice: Math.max(0, Number(e.target.value) || 0) })
                         }
-                        className="w-18 rounded-[7px] border border-black/10 bg-[#F9F9FB] px-2 py-1 text-right tabular-nums outline-none focus:border-[#007AFF] focus:bg-white"
+                        className="w-20 rounded-[7px] border border-black/10 bg-[#F9F9FB] px-2 py-1 text-right font-semibold tabular-nums outline-none focus:border-[#007AFF] focus:bg-white"
                       />
                     </td>
                     <td className="px-2 py-1.5 text-right">

@@ -97,11 +97,9 @@ export const InventoryPage: React.FC = () => {
   });
 
   // Stocktake state
-  const [stocktakeMode, setStocktakeMode] = useState<'anomalies' | 'manual'>('anomalies');
   const [stocktakeWh, setStocktakeWh] = useState<string>('总仓');
   const [stocktakeSearch, setStocktakeSearch] = useState('');
   const [countedMap, setCountedMap] = useState<Record<string, string>>({});
-  const [microActualMap, setMicroActualMap] = useState<Record<string, string>>({});
   const [stocktakeNote, setStocktakeNote] = useState('');
 
   // Transfer state
@@ -234,19 +232,23 @@ export const InventoryPage: React.FC = () => {
     e.preventDefault();
     if (!form.name.trim()) return;
     const stockNum = Math.max(0, Number(form.stock) || 0);
+    const packSpecClean = form.packSpec.trim() || '1x1';
+    const packSize = parsePackSize(packSpecClean);
+    const purchaseUnitCost = Number(form.latestLooseCost) || 0;
+    const retailUnitPrice = Number(form.wholesaleLoosePrice) || 0;
     const payload: Omit<WholesaleProduct, 'id'> = {
       productCode: form.productCode.trim(),
       barcode: form.barcode.trim(),
       name: form.name.trim(),
-      packSpec: form.packSpec.trim() || '1x1',
+      packSpec: packSpecClean,
       model: form.model.trim(),
-      latestCaseCost: Number(form.latestCaseCost) || 0,
-      latestLooseCost: Number(form.latestLooseCost) || 0,
-      wholesaleCasePrice: Number(form.wholesaleCasePrice) || 0,
-      wholesaleLoosePrice: Number(form.wholesaleLoosePrice) || 0,
+      latestCaseCost: Number((purchaseUnitCost * packSize).toFixed(2)),
+      latestLooseCost: purchaseUnitCost,
+      wholesaleCasePrice: Number((retailUnitPrice * packSize).toFixed(2)),
+      wholesaleLoosePrice: retailUnitPrice,
       factoryCasePrice: Number(form.factoryCasePrice) || 0,
       factoryLoosePrice: Number(form.factoryLoosePrice) || 0,
-      costPrice: Number(form.costPrice) || Number(form.latestLooseCost) || 0,
+      costPrice: Number(form.costPrice) || purchaseUnitCost || 0,
       stock: stockNum,
       availableStock: stockNum,
       minStock: Math.max(0, Number(form.minStock) || 0),
@@ -297,46 +299,6 @@ export const InventoryPage: React.FC = () => {
     () => new Set(overdueOrderRequests.map((r) => r.productId)),
     [overdueOrderRequests]
   );
-
-  // 3-color anomaly classification across 总仓 / 新铺 / 红旗仓
-  const anomalies = useMemo(() => {
-    return products
-      .map((p) => {
-        const ws = getWarehouseStocks(p);
-        const total = WAREHOUSES.reduce((s, w) => s + (ws[w] ?? 0), 0);
-        const negWhs = WAREHOUSES.filter((w) => (ws[w] ?? 0) < 0);
-        const posWhs = WAREHOUSES.filter((w) => (ws[w] ?? 0) > 0);
-        const isOverdue = overdueProductIds.has(p.id);
-        if (negWhs.length === 0 && !isOverdue) return null;
-
-        const packSize = parsePackSize(p.packSpec);
-        const primaryNegWh = negWhs[0] ?? '总仓';
-        const negQty = ws[primaryNegWh] ?? 0;
-        const bestSurplusWh = posWhs.sort((a, b) => (ws[b] ?? 0) - (ws[a] ?? 0))[0];
-        const bestSurplusQty = bestSurplusWh ? ws[bestSurplusWh] ?? 0 : 0;
-
-        let level: 'red' | 'orange' | 'yellow' = 'yellow';
-        if ((total < 0 && Math.abs(total) >= packSize) || isOverdue) {
-          level = 'red';
-        } else if (negWhs.length > 0 && bestSurplusQty > 0) {
-          level = 'orange';
-        }
-
-        return {
-          product: p,
-          ws,
-          total,
-          packSize,
-          primaryNegWh,
-          negQty,
-          bestSurplusWh,
-          bestSurplusQty,
-          isOverdue,
-          level,
-        };
-      })
-      .filter((x): x is NonNullable<typeof x> => x !== null);
-  }, [products, overdueProductIds]);
 
   const filteredManualStocktakeProducts = useMemo(() => {
     const q = stocktakeSearch.trim().toLowerCase();
@@ -826,307 +788,71 @@ export const InventoryPage: React.FC = () => {
         </div>
       )}
 
-      {/* Sub-Tab 4: Stocktake (3-Color Micro-Fix + Per-Warehouse Check) */}
+      {/* Sub-Tab 4: Stocktake (Per-Warehouse Check) */}
       {inventorySubTab === 'stocktake' && (
         <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-3">
           <div className="ios-card flex min-h-0 flex-col lg:col-span-2 overflow-hidden">
-            {/* Top Mode Switcher */}
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-black/[0.06] px-4 py-3">
               <div className="flex items-center gap-2">
-                <div className="flex items-center rounded-[10px] bg-[#F2F2F7] p-0.5 text-[12px]">
-                  <button
-                    type="button"
-                    onClick={() => setStocktakeMode('anomalies')}
-                    className={`rounded-[8px] px-3 py-1 font-semibold transition-all ${
-                      stocktakeMode === 'anomalies'
-                        ? 'bg-white text-[#1C1C1E] shadow-2xs'
-                        : 'text-[#8E8E93] hover:text-[#1C1C1E]'
-                    }`}
-                  >
-                    三色异常诊断与微盘纠偏 ({anomalies.length})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setStocktakeMode('manual')}
-                    className={`rounded-[8px] px-3 py-1 font-semibold transition-all ${
-                      stocktakeMode === 'manual'
-                        ? 'bg-white text-[#1C1C1E] shadow-2xs'
-                        : 'text-[#8E8E93] hover:text-[#1C1C1E]'
-                    }`}
-                  >
-                    按仓抽盘 / 盘点单
-                  </button>
-                </div>
+                <ClipboardCheck className="h-4 w-4 text-[#007AFF]" />
+                <span className="text-[14.5px] font-semibold text-[#1C1C1E]">
+                  按仓抽盘 / 盘点单
+                </span>
                 <span className="hidden sm:inline-flex rounded-full bg-[#34C759]/12 px-2.5 py-0.5 text-[11px] font-medium text-[#248A3D]">
                   仅调数量 · 不改统一成本与毛利
                 </span>
               </div>
 
-              {stocktakeMode === 'manual' && (
-                <div className="flex flex-wrap items-center gap-2">
-                  <select
-                    value={stocktakeWh}
-                    onChange={(e) => {
-                      setStocktakeWh(e.target.value);
-                      setCountedMap({});
-                    }}
-                    className="h-8 rounded-[9px] border border-black/10 bg-white px-2.5 text-[12.5px] font-medium outline-none"
-                  >
-                    {WAREHOUSES.map((w) => (
-                      <option key={w} value={w}>
-                        {w}
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    type="text"
-                    value={stocktakeNote}
-                    onChange={(e) => setStocktakeNote(e.target.value)}
-                    placeholder="盘点说明..."
-                    className="h-8 w-36 rounded-[9px] bg-[#F2F2F7] px-3 text-[12.5px] outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (stocktakeDiffs.length === 0) {
-                        showToast('当前没有盘点差异', 'info');
-                        return;
-                      }
-                      submitStocktake({
-                        warehouse: stocktakeWh,
-                        items: stocktakeDiffs,
-                        totalDiffValue: Number(
-                          stocktakeDiffs.reduce((s, i) => s + i.costDiff, 0).toFixed(2)
-                        ),
-                        note: stocktakeNote.trim() || `${stocktakeWh} 抽盘 ${stocktakeDiffs.length} 项`,
-                        mode: 'manual',
-                      });
-                      setCountedMap({});
-                      setStocktakeNote('');
-                    }}
-                    className="ios-press h-8 rounded-[9px] bg-[#007AFF] px-3.5 text-[12.5px] font-semibold text-white"
-                  >
-                    提交盘点 ({stocktakeDiffs.length})
-                  </button>
-                </div>
-              )}
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={stocktakeWh}
+                  onChange={(e) => {
+                    setStocktakeWh(e.target.value);
+                    setCountedMap({});
+                  }}
+                  className="h-8 rounded-[9px] border border-black/10 bg-white px-2.5 text-[12.5px] font-medium outline-none"
+                >
+                  {WAREHOUSES.map((w) => (
+                    <option key={w} value={w}>
+                      {w}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  value={stocktakeNote}
+                  onChange={(e) => setStocktakeNote(e.target.value)}
+                  placeholder="盘点说明..."
+                  className="h-8 w-36 rounded-[9px] bg-[#F2F2F7] px-3 text-[12.5px] outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (stocktakeDiffs.length === 0) {
+                      showToast('当前没有盘点差异', 'info');
+                      return;
+                    }
+                    submitStocktake({
+                      warehouse: stocktakeWh,
+                      items: stocktakeDiffs,
+                      totalDiffValue: Number(
+                        stocktakeDiffs.reduce((s, i) => s + i.costDiff, 0).toFixed(2)
+                      ),
+                      note: stocktakeNote.trim() || `${stocktakeWh} 抽盘 ${stocktakeDiffs.length} 项`,
+                      mode: 'manual',
+                    });
+                    setCountedMap({});
+                    setStocktakeNote('');
+                  }}
+                  className="ios-press h-8 rounded-[9px] bg-[#007AFF] px-3.5 text-[12.5px] font-semibold text-white"
+                >
+                  提交盘点 ({stocktakeDiffs.length})
+                </button>
+              </div>
             </div>
 
-            {/* Body: Anomalies Mode vs Manual Warehouse Check */}
-            {stocktakeMode === 'anomalies' ? (
-              <div className="flex-1 space-y-3 overflow-y-auto p-4">
-                {anomalies.length === 0 ? (
-                  <div className="flex h-48 flex-col items-center justify-center text-center text-[#8E8E93]">
-                    <ClipboardCheck className="mb-2 h-8 w-8 text-[#34C759]" />
-                    <div className="text-[14px] font-semibold text-[#1C1C1E]">
-                      三仓暂无负库存或超期漏单异常
-                    </div>
-                    <div className="mt-1 text-[12px]">
-                      可随时切换「按仓抽盘 / 盘点单」对总仓、新铺或红旗仓进行单品抽盘
-                    </div>
-                  </div>
-                ) : (
-                  anomalies.map((item) => {
-                    const p = item.product;
-                    const inlineVal = microActualMap[p.id] ?? '0';
-                    const borderStyle =
-                      item.level === 'red'
-                        ? 'border-[#FF3B30]/35 bg-[#FF3B30]/[0.03]'
-                        : item.level === 'orange'
-                          ? 'border-[#FF9500]/35 bg-[#FF9500]/[0.04]'
-                          : 'border-[#FFCC00]/50 bg-[#FFCC00]/[0.06]';
-
-                    return (
-                      <div
-                        key={p.id}
-                        className={`rounded-[14px] border p-3.5 space-y-2.5 ${borderStyle}`}
-                      >
-                        <div className="flex flex-wrap items-start justify-between gap-2">
-                          <div>
-                            <div className="flex flex-wrap items-center gap-2">
-                              {item.level === 'red' && (
-                                <span className="rounded-full bg-[#FF3B30] px-2 py-0.5 text-[10.5px] font-bold text-white">
-                                  🔴 疑似漏录进货
-                                </span>
-                              )}
-                              {item.level === 'orange' && (
-                                <span className="rounded-full bg-[#FF9500] px-2 py-0.5 text-[10.5px] font-bold text-white">
-                                  🟠 疑似漏录转仓
-                                </span>
-                              )}
-                              {item.level === 'yellow' && (
-                                <span className="rounded-full bg-[#D99B00] px-2 py-0.5 text-[10.5px] font-bold text-white">
-                                  🟡 小额账实偏差
-                                </span>
-                              )}
-                              <span className="text-[14px] font-bold text-[#1C1C1E]">
-                                {p.name}
-                              </span>
-                              <span className="text-[11.5px] text-[#8E8E93] tabular-nums">
-                                {p.productCode} · {p.packSpec}
-                              </span>
-                            </div>
-
-                            <div className="mt-1.5 flex flex-wrap items-center gap-3 text-[12px] tabular-nums">
-                              {WAREHOUSES.map((w) => (
-                                <span
-                                  key={w}
-                                  className={`rounded px-2 py-0.5 font-medium ${
-                                    (item.ws[w] ?? 0) < 0
-                                      ? 'bg-[#FF3B30]/12 text-[#FF3B30] font-bold'
-                                      : 'bg-white text-[#3A3A3C]'
-                                  }`}
-                                >
-                                  {w}: {item.ws[w] ?? 0}
-                                </span>
-                              ))}
-                              <span className="text-[#8E8E93]">
-                                全公司合计:{' '}
-                                <strong className={item.total < 0 ? 'text-[#FF3B30]' : 'text-[#1C1C1E]'}>
-                                  {item.total}
-                                </strong>
-                              </span>
-                            </div>
-                          </div>
-
-                          <div className="text-right text-[11.5px] text-[#8E8E93]">
-                            <div>主供：{p.mainSupplier || '未指定'}</div>
-                            <div>上次进货：{p.lastDate ? formatDateSlash(p.lastDate) : '—'}</div>
-                          </div>
-                        </div>
-
-                        {/* Action Bar per Diagnosis Level */}
-                        {item.level === 'orange' && item.bestSurplusWh && (
-                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] bg-white px-3 py-2 text-[12px]">
-                            <span className="text-[#3A3A3C]">
-                              诊断：<strong>{item.primaryNegWh}</strong> 为 {item.negQty}，但{' '}
-                              <strong>{item.bestSurplusWh}</strong> 账面有余货{' '}
-                              <strong className="text-[#34C759]">{item.bestSurplusQty}</strong>，大概率是搬货未开转仓单
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const transferAmount = Math.min(
-                                  item.bestSurplusQty,
-                                  Math.abs(item.negQty)
-                                );
-                                submitTransfer({
-                                  fromWarehouse: item.bestSurplusWh,
-                                  toWarehouse: item.primaryNegWh,
-                                  items: [
-                                    { productId: p.id, name: p.name, qty: transferAmount },
-                                  ],
-                                  note: `负库存一键补转仓 (${item.bestSurplusWh}→${item.primaryNegWh})`,
-                                });
-                              }}
-                              className="ios-press rounded-[8px] bg-[#FF9500] px-3 py-1.5 font-semibold text-white"
-                            >
-                              一键补转仓 {Math.min(item.bestSurplusQty, Math.abs(item.negQty))} 到{item.primaryNegWh}
-                            </button>
-                          </div>
-                        )}
-
-                        {item.level === 'red' && (
-                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] bg-white px-3 py-2 text-[12px]">
-                            <span className="text-[#FF3B30] font-medium">
-                              {item.isOverdue
-                                ? '关联订货已超期未录进货单，禁止静默盘盈抹平，请核对纸质单据后补录进货单！'
-                                : `三仓合计缺口达 ${Math.abs(item.total)}（≥1整件），疑似漏录进货单，禁止静默抹平！`}
-                            </span>
-                            <div className="flex items-center gap-2">
-                              <button
-                                type="button"
-                                onClick={() => jumpToPurchaseForProduct(p, item.total)}
-                                className="ios-press rounded-[8px] bg-[#FF3B30] px-3 py-1.5 font-semibold text-white"
-                              >
-                                去补录进货单
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  submitStocktake({
-                                    warehouse: item.primaryNegWh,
-                                    items: [
-                                      {
-                                        productId: p.id,
-                                        productCode: p.productCode,
-                                        name: p.name,
-                                        systemQty: item.negQty,
-                                        actualQty: 0,
-                                        diff: 0 - item.negQty,
-                                        costDiff: Number(((0 - item.negQty) * p.costPrice).toFixed(2)),
-                                      },
-                                    ],
-                                    totalDiffValue: Number(((0 - item.negQty) * p.costPrice).toFixed(2)),
-                                    note: `人工核实非漏进货，按期初旧账微盘盈归零 (${item.primaryNegWh})`,
-                                    mode: 'micro_fix',
-                                  });
-                                }}
-                                className="ios-press rounded-[8px] border border-black/10 bg-[#F2F2F7] px-2.5 py-1.5 font-medium text-[#636366] hover:text-[#1C1C1E]"
-                              >
-                                确认旧账微盘盈归零
-                              </button>
-                            </div>
-                          </div>
-                        )}
-
-                        {item.level === 'yellow' && (
-                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] bg-white px-3 py-2 text-[12px]">
-                            <span className="text-[#3A3A3C]">
-                              小额散件账实偏差（{item.primaryNegWh} 账面 {item.negQty}），可直接填实盘或归零：
-                            </span>
-                            <div className="flex items-center gap-2">
-                              <span className="text-[#8E8E93]">实盘</span>
-                              <input
-                                type="number"
-                                min={0}
-                                value={inlineVal}
-                                onChange={(e) =>
-                                  setMicroActualMap((prev) => ({
-                                    ...prev,
-                                    [p.id]: e.target.value,
-                                  }))
-                                }
-                                className="h-7 w-16 rounded-[7px] border border-black/15 px-2 text-right tabular-nums font-semibold outline-none focus:border-[#007AFF]"
-                              />
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const actual = Math.max(0, Math.round(Number(inlineVal) || 0));
-                                  const diff = actual - item.negQty;
-                                  submitStocktake({
-                                    warehouse: item.primaryNegWh,
-                                    items: [
-                                      {
-                                        productId: p.id,
-                                        productCode: p.productCode,
-                                        name: p.name,
-                                        systemQty: item.negQty,
-                                        actualQty: actual,
-                                        diff,
-                                        costDiff: Number((diff * p.costPrice).toFixed(2)),
-                                      },
-                                    ],
-                                    totalDiffValue: Number((diff * p.costPrice).toFixed(2)),
-                                    note: `微盘点修正 (${item.primaryNegWh}: ${item.negQty}→${actual})`,
-                                    mode: 'micro_fix',
-                                  });
-                                }}
-                                className="ios-press rounded-[8px] bg-[#007AFF] px-3 py-1 font-semibold text-white"
-                              >
-                                微盘点修正
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            ) : (
-              /* Manual Per-Warehouse Spot Check */
-              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            {/* Per-Warehouse Spot Check */}
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
                 <div className="flex items-center justify-between gap-2 border-b border-black/[0.05] bg-[#F9F9FB] px-4 py-2 text-[12px]">
                   <input
                     value={stocktakeSearch}
@@ -1202,7 +928,6 @@ export const InventoryPage: React.FC = () => {
                   </table>
                 </div>
               </div>
-            )}
           </div>
 
           <div className="ios-card flex min-h-0 flex-col overflow-hidden">
@@ -1236,7 +961,28 @@ export const InventoryPage: React.FC = () => {
                       参考损益 {st.totalDiffValue >= 0 ? '+' : ''}¥{st.totalDiffValue.toFixed(2)}
                     </span>
                   </div>
-                  <div className="mt-1 font-medium text-[#1C1C1E]">{st.note}</div>
+                  <div className="mt-1.5 space-y-0.5">
+                    {st.items.map((it, idx) => (
+                      <div
+                        key={`${st.id}-${it.productId}-${idx}`}
+                        className="flex items-center justify-between gap-2 text-[12px]"
+                      >
+                        <span className="truncate font-semibold text-[#1C1C1E]">
+                          {it.name}
+                        </span>
+                        <span
+                          className={`shrink-0 tabular-nums font-semibold ${
+                            it.diff >= 0 ? 'text-[#34C759]' : 'text-[#FF3B30]'
+                          }`}
+                        >
+                          {it.diff >= 0 ? `+${it.diff}` : it.diff}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                  {st.note && (
+                    <div className="mt-1 text-[11.5px] text-[#636366]">{st.note}</div>
+                  )}
                   <div className="mt-0.5 text-[11px] text-[#AEAEB2] tabular-nums">
                     {formatDateSlash(st.createdAt)}
                   </div>
@@ -1539,17 +1285,7 @@ export const InventoryPage: React.FC = () => {
             />
           </div>
           <div>
-            <label className="mb-1 block text-[11.5px] text-[#8E8E93]">件最新进价</label>
-            <input
-              type="number"
-              step="0.01"
-              value={form.latestCaseCost}
-              onChange={(e) => setForm({ ...form, latestCaseCost: e.target.value })}
-              className="h-9 w-full rounded-[9px] border border-black/10 px-2.5 tabular-nums"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-[11.5px] text-[#8E8E93]">散最新进价</label>
+            <label className="mb-1 block text-[11.5px] text-[#8E8E93]">进货价格 (最新进价)</label>
             <input
               type="number"
               step="0.01"
@@ -1559,12 +1295,12 @@ export const InventoryPage: React.FC = () => {
             />
           </div>
           <div>
-            <label className="mb-1 block text-[11.5px] text-[#8E8E93]">批发件价</label>
+            <label className="mb-1 block text-[11.5px] text-[#8E8E93]">零售价 (标准推荐散价)</label>
             <input
               type="number"
               step="0.01"
-              value={form.wholesaleCasePrice}
-              onChange={(e) => setForm({ ...form, wholesaleCasePrice: e.target.value })}
+              value={form.wholesaleLoosePrice}
+              onChange={(e) => setForm({ ...form, wholesaleLoosePrice: e.target.value })}
               className="h-9 w-full rounded-[9px] border border-black/10 px-2.5 tabular-nums"
             />
           </div>
