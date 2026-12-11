@@ -69,6 +69,9 @@ export const PurchasePage: React.FC = () => {
   const [usePrepaid, setUsePrepaid] = useState<boolean>(
     (initialDoc?.prepaidUsed ?? 0) > 0
   );
+  const [linkedOrderRequestIds, setLinkedOrderRequestIds] = useState<string[]>(
+    initialDoc?.linkedOrderRequestIds ?? []
+  );
   const [hubDocNoQuery, setHubDocNoQuery] = useState('');
   const [hubSupplierFilter, setHubSupplierFilter] = useState('all');
 
@@ -88,6 +91,23 @@ export const PurchasePage: React.FC = () => {
   const currentDocRecord = purchaseDocs.find((d) => d.id === editingDocId);
   const currentStatus = currentDocRecord?.status ?? 'draft';
   const activeSupplier = suppliers.find((s) => s.id === supplierId);
+  const reservedPrepayByOthers = useMemo(
+    () =>
+      purchaseDocs
+        .filter(
+          (d) =>
+            d.id !== editingDocId &&
+            d.supplierId === supplierId &&
+            d.docType === 'inbound' &&
+            (d.status === 'draft' || d.status === 'audited')
+        )
+        .reduce((s, d) => s + (d.prepaidUsed ?? 0), 0),
+    [purchaseDocs, editingDocId, supplierId]
+  );
+  const effectiveAvailablePrepay = Math.max(
+    0,
+    Number(((activeSupplier?.prepaidBalance ?? 0) - reservedPrepayByOthers).toFixed(2))
+  );
 
   const loadDocument = (doc: PurchaseDocument) => {
     setEditingDocId(doc.id);
@@ -104,13 +124,22 @@ export const PurchasePage: React.FC = () => {
     setSettlementMode(doc.settlementMode ?? (doc.paidAmount >= doc.totalAmount ? 'paid' : doc.paidAmount > 0 ? 'partial' : 'credit'));
     setPaidAmountInput(doc.paidAmount);
     setUsePrepaid((doc.prepaidUsed ?? 0) > 0);
+    setLinkedOrderRequestIds(doc.linkedOrderRequestIds ?? []);
     setView('workbench');
   };
 
   const createNewDocument = (type: PurchaseDocType = docType) => {
+    if (
+      view === 'workbench' &&
+      currentStatus === 'draft' &&
+      items.length > 0 &&
+      !window.confirm('当前单据尚未保存/过账，新建或切换将清空已选商品，确定继续？')
+    ) {
+      return;
+    }
     const meta = DOC_TYPE_META[type];
     const seq = String(purchaseDocs.length + 1).padStart(3, '0');
-    const today = new Date().toISOString().slice(0, 10);
+    const today = getTodayStr();
     setEditingDocId(`pd-${Date.now()}`);
     setDocType(type);
     setDocNo(`${meta.prefix}${today.replace(/-/g, '')}${seq}`);
@@ -125,6 +154,7 @@ export const PurchasePage: React.FC = () => {
     setSettlementMode('credit');
     setPaidAmountInput(0);
     setUsePrepaid(false);
+    setLinkedOrderRequestIds([]);
     setView('workbench');
   };
 
@@ -143,6 +173,12 @@ export const PurchasePage: React.FC = () => {
     setHandler('陈采购');
     setInvoiceType('普通发票');
     setRemark(pendingPurchasePreset.remark || '补录采购进货单');
+    setLinkedOrderRequestIds(
+      pendingPurchasePreset.orderRequestId ? [pendingPurchasePreset.orderRequestId] : []
+    );
+    setSettlementMode('credit');
+    setPaidAmountInput(0);
+    setUsePrepaid(false);
 
     if (prod) {
       const packSize = parsePackSize(prod.packSpec);
@@ -170,7 +206,7 @@ export const PurchasePage: React.FC = () => {
           loosePrice,
           discount: 100,
           discountAmount: 0,
-          discountedUnitPrice: casePrice,
+          discountedUnitPrice: loosePrice,
           amount,
           origin: prod.storeCode || '茂名总仓',
           commissionable: false,
@@ -193,7 +229,7 @@ export const PurchasePage: React.FC = () => {
     const totalCases = items.reduce((s, i) => s + i.caseQty, 0);
     const totalLooseQty = items.reduce((s, i) => s + i.caseQty * i.packSize + i.looseQty, 0);
     const totalAmount = Number(items.reduce((s, i) => s + i.amount, 0).toFixed(2));
-    const availPrepay = activeSupplier?.prepaidBalance ?? 0;
+    const availPrepay = effectiveAvailablePrepay;
     const prepaidUsed =
       docType === 'inbound' && usePrepaid ? Math.min(availPrepay, totalAmount) : 0;
     const paidAmount =
@@ -228,6 +264,8 @@ export const PurchasePage: React.FC = () => {
       paidAmount,
       prepaidUsed: Number(prepaidUsed.toFixed(2)),
       settlementMode,
+      linkedOrderRequestIds:
+        linkedOrderRequestIds.length > 0 ? linkedOrderRequestIds : undefined,
     };
   };
 
@@ -335,7 +373,8 @@ export const PurchasePage: React.FC = () => {
             items={items}
             settlementMode={settlementMode}
             settledNowAmount={paidAmountInput}
-            availablePrepaid={docType === 'inbound' ? activeSupplier?.prepaidBalance ?? 0 : 0}
+            availablePrepaid={docType === 'inbound' ? effectiveAvailablePrepay : 0}
+            creditOffsetAmount={currentDocRecord?.creditOffsetAmount ?? 0}
             usePrepaid={usePrepaid}
             onChangeSettlement={(patch) => {
               if (patch.settlementMode !== undefined) setSettlementMode(patch.settlementMode);
@@ -345,7 +384,10 @@ export const PurchasePage: React.FC = () => {
             onChangeHeader={(patch) => {
               if (patch.date !== undefined) setDate(patch.date);
               if (patch.deliveryDate !== undefined) setDeliveryDate(patch.deliveryDate);
-              if (patch.partnerId !== undefined) setSupplierId(patch.partnerId);
+              if (patch.partnerId !== undefined) {
+                setSupplierId(patch.partnerId);
+                setUsePrepaid(false);
+              }
               if (patch.warehouse !== undefined) setWarehouse(patch.warehouse);
               if (patch.handler !== undefined) setHandler(patch.handler);
               if (patch.invoiceOrPayValue !== undefined)
@@ -356,6 +398,7 @@ export const PurchasePage: React.FC = () => {
             onNewDoc={() => createNewDocument(docType)}
             onSave={handleSave}
             onAudit={handleAudit}
+            onUnaudit={() => editingDocId && updatePurchaseStatus(editingDocId, 'draft')}
             onComplete={handleComplete}
             onVoid={handleVoid}
           />

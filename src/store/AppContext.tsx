@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   initialCustomerToteLogs,
   initialCustomerTotes,
@@ -23,6 +23,7 @@ import {
   initialWmsZones,
 } from '../data/seedData';
 import type {
+  BillLineItem,
   CustomerProductPrice,
   CustomerToteBalance,
   CustomerToteLog,
@@ -55,7 +56,143 @@ import type {
   WmsWarehouse,
   WmsZone,
 } from '../types';
+import { getTodayStr } from '../utils/dateHelper';
+import { parsePackSize } from '../utils/xlsxHelper';
 
+function nextUid(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function nextDocSeq(docs: Array<{ docNo: string }>, prefixWithDate: string): string {
+  const maxSeq = docs.reduce((max, d) => {
+    if (!d.docNo.startsWith(prefixWithDate)) return max;
+    const tail = Number(d.docNo.slice(prefixWithDate.length));
+    return Number.isFinite(tail) && tail > max ? tail : max;
+  }, 0);
+  return `${prefixWithDate}${String(maxSeq + 1).padStart(2, '0')}`;
+}
+
+function nextPgNo(
+  wmsChecks: WmsCheckRecord[],
+  stagingItems: StagingItem[],
+  todayCompact: string
+): string {
+  return nextDocSeq(
+    [
+      ...wmsChecks.map((c) => ({ docNo: c.checkNo })),
+      ...stagingItems.map((s) => ({ docNo: s.packNo })),
+    ],
+    `PG${todayCompact}`
+  );
+}
+
+export function getPurchaseUnpaid(d: PurchaseDocument): number {
+  return Number(
+    Math.max(
+      0,
+      d.totalAmount - d.paidAmount - (d.prepaidUsed ?? 0) - (d.creditOffsetAmount ?? 0)
+    ).toFixed(2)
+  );
+}
+
+export function getSalesUnpaid(d: SalesDocument): number {
+  return Number(
+    Math.max(0, d.totalAmount - d.receivedAmount - (d.creditOffsetAmount ?? 0)).toFixed(2)
+  );
+}
+
+type Allocation = { docId: string; amount: number };
+
+function allocatePurchaseFifo(
+  docs: PurchaseDocument[],
+  supplierId: string,
+  amount: number
+): { docs: PurchaseDocument[]; allocations: Allocation[] } {
+  if (amount <= 0.009) return { docs, allocations: [] };
+  const candidates = docs
+    .filter(
+      (d) =>
+        d.supplierId === supplierId &&
+        d.status === 'completed' &&
+        d.docType === 'inbound' &&
+        getPurchaseUnpaid(d) > 0.009
+    )
+    .sort((a, b) => a.date.localeCompare(b.date) || a.docNo.localeCompare(b.docNo));
+
+  let remain = amount;
+  const allocMap = new Map<string, number>();
+  for (const d of candidates) {
+    if (remain <= 0.009) break;
+    const apply = Number(Math.min(getPurchaseUnpaid(d), remain).toFixed(2));
+    if (apply > 0) {
+      allocMap.set(d.id, apply);
+      remain = Number((remain - apply).toFixed(2));
+    }
+  }
+  if (allocMap.size === 0) return { docs, allocations: [] };
+  const nextDocs = docs.map((d) => {
+    const apply = allocMap.get(d.id);
+    if (!apply) return d;
+    const newPaid = Number((d.paidAmount + apply).toFixed(2));
+    const settled = newPaid + (d.prepaidUsed ?? 0) + (d.creditOffsetAmount ?? 0);
+    return {
+      ...d,
+      paidAmount: newPaid,
+      settlementMode: (settled >= d.totalAmount - 0.009 ? 'paid' : 'partial') as 'paid' | 'partial',
+    };
+  });
+  return {
+    docs: nextDocs,
+    allocations: Array.from(allocMap.entries()).map(([docId, amt]) => ({ docId, amount: amt })),
+  };
+}
+
+function allocateSalesFifo(
+  docs: SalesDocument[],
+  customerId: string,
+  amount: number
+): { docs: SalesDocument[]; allocations: Allocation[] } {
+  if (amount <= 0.009) return { docs, allocations: [] };
+  const candidates = docs
+    .filter(
+      (d) =>
+        d.customerId === customerId &&
+        d.status === 'completed' &&
+        d.docType !== 'return' &&
+        getSalesUnpaid(d) > 0.009
+    )
+    .sort((a, b) => a.date.localeCompare(b.date) || a.docNo.localeCompare(b.docNo));
+
+  let remain = amount;
+  const allocMap = new Map<string, number>();
+  for (const d of candidates) {
+    if (remain <= 0.009) break;
+    const apply = Number(Math.min(getSalesUnpaid(d), remain).toFixed(2));
+    if (apply > 0) {
+      allocMap.set(d.id, apply);
+      remain = Number((remain - apply).toFixed(2));
+    }
+  }
+  if (allocMap.size === 0) return { docs, allocations: [] };
+  const nextDocs = docs.map((d) => {
+    const apply = allocMap.get(d.id);
+    if (!apply) return d;
+    const newReceived = Number((d.receivedAmount + apply).toFixed(2));
+    const settled = newReceived + (d.creditOffsetAmount ?? 0);
+    return {
+      ...d,
+      receivedAmount: newReceived,
+      settlementMode: (settled >= d.totalAmount - 0.009 ? 'paid' : 'partial') as 'paid' | 'partial',
+    };
+  });
+  return {
+    docs: nextDocs,
+    allocations: Array.from(allocMap.entries()).map(([docId, amt]) => ({ docId, amount: amt })),
+  };
+}
 const STORAGE_KEY = 'hengda_wholesale_ios_v1';
 
 export type QuickAppId =
@@ -304,6 +441,7 @@ interface AppContextValue extends PersistedState {
     caseQty: number;
     looseQty: number;
   }) => void;
+  voidFinanceRecord: (recordId: string) => void;
   settleDocumentCredit: (params: {
     docKind: 'purchase' | 'sales';
     docId: string;
@@ -424,11 +562,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [masterSupplierSearch, setMasterSupplierSearch] = useState<string>('');
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
+  const storageAlertedRef = useRef(false);
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      storageAlertedRef.current = false;
     } catch {
-      // Ignore quota errors
+      showToast('本地存储空间已满，当前更改未能保存，请清理图片或导出备份', 'error');
+      if (!storageAlertedRef.current) {
+        storageAlertedRef.current = true;
+        window.alert(
+          '本地存储空间已满，当前更改未能保存！请立即导出备份或清理商品图片，切勿继续开单以免刷新后丢单。'
+        );
+      }
     }
   }, [state]);
 
@@ -510,71 +656,220 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const importProducts = (items: WholesaleProduct[], mode: 'merge' | 'replace') => {
     setState((prev) => {
       if (mode === 'replace') {
-        return { ...prev, products: items };
+        return {
+          ...prev,
+          products: items.map((item) => {
+            const wh = normalizeWh(item.defaultWarehouse);
+            const ws = getWarehouseStocks({ ...item, defaultWarehouse: wh });
+            const total = sumWhStocks(ws);
+            return { ...item, defaultWarehouse: wh, warehouseStocks: ws, stock: total, availableStock: total };
+          }),
+        };
       }
       const existingByCode = new Map(prev.products.map((p) => [p.productCode, p]));
       items.forEach((item) => {
         const hit = existingByCode.get(item.productCode);
-        existingByCode.set(item.productCode, hit ? { ...item, id: hit.id } : item);
+        const wh = normalizeWh(item.defaultWarehouse || hit?.defaultWarehouse);
+        if (hit) {
+          existingByCode.set(item.productCode, {
+            ...item,
+            id: hit.id,
+            defaultWarehouse: wh,
+            warehouseStocks: hit.warehouseStocks,
+            stock: hit.stock,
+            availableStock: hit.availableStock,
+            costPrice: hit.costPrice,
+            imageUrl: item.imageUrl || hit.imageUrl,
+          });
+        } else {
+          const ws = getWarehouseStocks({ ...item, defaultWarehouse: wh });
+          const total = sumWhStocks(ws);
+          existingByCode.set(item.productCode, {
+            ...item,
+            defaultWarehouse: wh,
+            warehouseStocks: ws,
+            stock: total,
+            availableStock: total,
+          });
+        }
       });
       return { ...prev, products: Array.from(existingByCode.values()) };
     });
-    showToast(`成功导入 ${items.length} 条商品数据（已保留原 22 列字段）`);
+    showToast(
+      mode === 'merge'
+        ? `成功更新 ${items.length} 条商品资料（已有商品已锁定保留当前分仓库存与成本价）`
+        : `成功导入 ${items.length} 条商品数据（已保留原 22 列字段与分仓库存/图片）`
+    );
+  };
+
+  const mergeDuplicateLines = (items: BillLineItem[]): BillLineItem[] => {
+    const map = new Map<string, BillLineItem>();
+    for (const item of items) {
+      const key = `${item.productId}::${item.loosePrice}::${item.discount}`;
+      const existing = map.get(key);
+      if (!existing) {
+        map.set(key, { ...item });
+      } else {
+        const totalUnits =
+          (existing.caseQty + item.caseQty) * (existing.packSize || 1) +
+          existing.looseQty +
+          item.looseQty;
+        const ps = existing.packSize || 1;
+        const mergedCase = ps > 1 ? Math.floor(totalUnits / ps) : totalUnits;
+        const mergedLoose = ps > 1 ? totalUnits % ps : 0;
+        const mergedAmount = Number((existing.amount + item.amount).toFixed(2));
+        const mergedDiscount = Number((existing.discountAmount + item.discountAmount).toFixed(2));
+        map.set(key, {
+          ...existing,
+          caseQty: mergedCase,
+          looseQty: mergedLoose,
+          amount: mergedAmount,
+          discountAmount: mergedDiscount,
+        });
+      }
+    }
+    return Array.from(map.values());
   };
 
   const savePurchaseDoc = (doc: PurchaseDocument) => {
+    const cleanItems = mergeDuplicateLines(doc.items);
+    const cleanDoc: PurchaseDocument = {
+      ...doc,
+      items: cleanItems,
+      totalCases: cleanItems.reduce((s, i) => s + i.caseQty, 0),
+      totalLooseQty: cleanItems.reduce((s, i) => s + i.caseQty * i.packSize + i.looseQty, 0),
+      totalAmount: Number(cleanItems.reduce((s, i) => s + i.amount, 0).toFixed(2)),
+    };
     setState((prev) => {
-      const exists = prev.purchaseDocs.some((d) => d.id === doc.id);
-      const nextDocs = exists
-        ? prev.purchaseDocs.map((d) => (d.id === doc.id ? doc : d))
-        : [doc, ...prev.purchaseDocs];
+      const existing = prev.purchaseDocs.find((d) => d.id === cleanDoc.id);
+      if (existing && (existing.status === 'completed' || existing.status === 'voided')) {
+        return prev;
+      }
+      const nextDocs = existing
+        ? prev.purchaseDocs.map((d) => (d.id === cleanDoc.id ? cleanDoc : d))
+        : [cleanDoc, ...prev.purchaseDocs];
       return { ...prev, purchaseDocs: nextDocs };
     });
-    showToast(`已保存单据 ${doc.docNo}`);
+    showToast(`已保存单据 ${cleanDoc.docNo}`);
   };
 
   const updatePurchaseStatus = (docId: string, nextStatus: DocStatus) => {
+    const preTarget = state.purchaseDocs.find((d) => d.id === docId);
+    if (preTarget) {
+      if (preTarget.status === nextStatus) return;
+      if (preTarget.status === 'completed' || preTarget.status === 'voided') {
+        showToast('已过账或已作废的单据不可再变更状态', 'warning');
+        return;
+      }
+      if (preTarget.docType === 'order' && nextStatus === 'completed') {
+        showToast('订货单不能直接入库，请生成采购进货单', 'warning');
+        return;
+      }
+    }
+
     setState((prev) => {
       const target = prev.purchaseDocs.find((d) => d.id === docId);
       if (!target || target.status === nextStatus) return prev;
+      if (target.status === 'completed' || target.status === 'voided') return prev;
+      if (target.docType === 'order' && nextStatus === 'completed') {
+        return prev;
+      }
 
       let nextProducts = prev.products;
       let nextSuppliers = prev.suppliers;
       let nextOrderRequests = prev.orderRequests;
+      let nextFinanceRecords = prev.financeRecords;
+      let actualPrepayUsed = Math.max(0, target.prepaidUsed ?? 0);
+      let creditOffset = 0;
 
-      // Completing an inbound/return updates warehouse stock, unified cost (with negative-stock circuit breaker), and supplier payable
-      if (nextStatus === 'completed' && target.status !== 'completed') {
+      // Completing an inbound/return updates warehouse stock, unified cost (with discount & negative-stock circuit breaker), supplier payable, and cash flow
+      if (nextStatus === 'completed') {
         const sign = target.docType === 'return' ? -1 : 1;
         const targetWh = normalizeWh(target.warehouse);
+
+        // Aggregate duplicate product lines in the same document
+        const aggMap = new Map<
+          string,
+          { deltaUnits: number; totalAmount: number; lastLine: (typeof target.items)[number] }
+        >();
+        for (const item of target.items) {
+          const units = (item.caseQty * item.packSize + item.looseQty) * sign;
+          const prevAgg = aggMap.get(item.productId);
+          if (prevAgg) {
+            aggMap.set(item.productId, {
+              deltaUnits: prevAgg.deltaUnits + units,
+              totalAmount: prevAgg.totalAmount + item.amount,
+              lastLine: item,
+            });
+          } else {
+            aggMap.set(item.productId, {
+              deltaUnits: units,
+              totalAmount: item.amount,
+              lastLine: item,
+            });
+          }
+        }
+
         nextProducts = prev.products.map((p) => {
-          const line = target.items.find((i) => i.productId === p.id);
-          if (!line) return p;
-          const deltaUnits = (line.caseQty * line.packSize + line.looseQty) * sign;
+          const agg = aggMap.get(p.id);
+          if (!agg) return p;
+          const line = agg.lastLine;
+          const deltaUnits = agg.deltaUnits;
           const ws = { ...getWarehouseStocks(p) };
           const prevTotalStock = sumWhStocks(ws);
           ws[targetWh] = (ws[targetWh] ?? 0) + deltaUnits;
           const nextTotalStock = sumWhStocks(ws);
 
-          // Unified company cost with negative-stock circuit breaker
+          // Unified company cost with discount & negative-stock circuit breaker
           let nextCostPrice = p.costPrice;
+          let returnCostPrice = p.costPrice;
+          if (target.docType === 'return' && prevTotalStock > 0 && nextTotalStock > 0) {
+            const remainingValue = prevTotalStock * p.costPrice - agg.totalAmount;
+            if (remainingValue > 0) {
+              returnCostPrice = Number((remainingValue / nextTotalStock).toFixed(4));
+            }
+          }
+          let rawIncomingUnitCost = p.latestLooseCost;
+          let effectiveUnitCost = p.latestLooseCost;
+          let isExplicitFreebie = false;
           if (target.docType === 'inbound' && deltaUnits > 0) {
-            const incomingUnitCost =
-              line.loosePrice > 0
-                ? line.loosePrice
-                : line.packSize > 0
-                  ? line.casePrice / line.packSize
+            isExplicitFreebie =
+              agg.totalAmount === 0 && (line.discount === 0 || line.loosePrice === 0);
+            rawIncomingUnitCost = isExplicitFreebie
+              ? 0
+              : agg.totalAmount > 0
+                ? agg.totalAmount / deltaUnits
+                : line.loosePrice > 0
+                  ? line.loosePrice
                   : p.costPrice;
+            effectiveUnitCost = Number(rawIncomingUnitCost.toFixed(4));
             if (prevTotalStock <= 0 || nextTotalStock <= 0) {
-              // Circuit breaker: never divide by <=0 stock; adopt incoming unit cost directly
-              nextCostPrice = Number(incomingUnitCost.toFixed(2));
+              nextCostPrice = effectiveUnitCost;
             } else {
               nextCostPrice = Number(
                 (
-                  (prevTotalStock * p.costPrice + deltaUnits * incomingUnitCost) /
+                  (prevTotalStock * p.costPrice + deltaUnits * rawIncomingUnitCost) /
                   nextTotalStock
-                ).toFixed(2)
+                ).toFixed(4)
               );
             }
+          }
+
+          if (target.docType === 'inbound') {
+            const caseUnitCost = Number((rawIncomingUnitCost * (line.packSize || 1)).toFixed(2));
+            return {
+              ...p,
+              warehouseStocks: ws,
+              stock: nextTotalStock,
+              availableStock: nextTotalStock,
+              costPrice: nextCostPrice,
+              lastDate: target.date,
+              lastCasePrice: isExplicitFreebie ? p.lastCasePrice : caseUnitCost,
+              lastLoosePrice: isExplicitFreebie ? p.lastLoosePrice : effectiveUnitCost,
+              latestCaseCost: isExplicitFreebie ? p.latestCaseCost : caseUnitCost,
+              latestLooseCost: isExplicitFreebie ? p.latestLooseCost : effectiveUnitCost,
+              lastQty: line.caseQty || line.looseQty,
+            };
           }
 
           return {
@@ -582,45 +877,134 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             warehouseStocks: ws,
             stock: nextTotalStock,
             availableStock: nextTotalStock,
-            costPrice: nextCostPrice,
-            lastDate: target.date,
-            lastCasePrice: line.casePrice,
-            lastLoosePrice: line.loosePrice,
-            latestCaseCost: line.casePrice,
-            latestLooseCost: line.loosePrice,
-            lastQty: line.caseQty || line.looseQty,
+            costPrice: returnCostPrice,
           };
         });
-
-        // Auto-reconcile confirmed order requests matching inbound items
         if (target.docType === 'inbound') {
-          const inboundIds = new Set(target.items.map((i) => i.productId));
-          nextOrderRequests = prev.orderRequests.map((req) =>
-            req.status === 'confirmed' && inboundIds.has(req.productId)
-              ? { ...req, status: 'received', linkedPurchaseDocNo: target.docNo }
-              : req
+          const linkedIds = new Set(target.linkedOrderRequestIds ?? []);
+          const inboundUnits = new Map<string, number>();
+          for (const it of target.items) {
+            inboundUnits.set(
+              it.productId,
+              (inboundUnits.get(it.productId) ?? 0) + it.caseQty * (it.packSize || 1) + it.looseQty
+            );
+          }
+          const remainUnits = new Map(inboundUnits);
+          const sortedReqs = [...prev.orderRequests].sort((a, b) =>
+            a.requestedAt.localeCompare(b.requestedAt)
           );
+          const updatedReqMap = new Map<string, OrderRequest>();
+          for (const req of sortedReqs) {
+            if (req.status !== 'confirmed') continue;
+            const matched =
+              linkedIds.size > 0
+                ? linkedIds.has(req.id)
+                : req.supplierId === target.supplierId && (remainUnits.get(req.productId) ?? 0) > 0;
+            if (!matched) continue;
+            const need = Math.max(
+              0,
+              req.caseQty * (req.packSize || 1) + req.looseQty - (req.receivedUnits ?? 0)
+            );
+            const avail = linkedIds.size > 0 ? need : remainUnits.get(req.productId) ?? 0;
+            const take = Math.min(need, avail);
+            if (linkedIds.size === 0) remainUnits.set(req.productId, avail - take);
+            const received = (req.receivedUnits ?? 0) + take;
+            const done = received >= req.caseQty * (req.packSize || 1) + req.looseQty;
+            updatedReqMap.set(req.id, {
+              ...req,
+              receivedUnits: received,
+              status: done ? 'received' : 'confirmed',
+              linkedPurchaseDocNo: target.docNo,
+            });
+          }
+          nextOrderRequests = prev.orderRequests.map((req) => updatedReqMap.get(req.id) ?? req);
         }
 
-        const usedPrepay = target.docType === 'inbound' ? Math.max(0, target.prepaidUsed ?? 0) : 0;
-        const rawUnpaid = Math.max(0, target.totalAmount - target.paidAmount - usedPrepay);
+        const sup = prev.suppliers.find((s) => s.id === target.supplierId);
+        const availPrepay = sup?.prepaidBalance ?? 0;
+        actualPrepayUsed =
+          target.docType === 'inbound'
+            ? Number(Math.min(availPrepay, actualPrepayUsed, target.totalAmount).toFixed(2))
+            : 0;
+
+        const rawUnpaid = Number((target.totalAmount - target.paidAmount - actualPrepayUsed).toFixed(2));
+        if (target.docType === 'inbound' && (sup?.payableBalance ?? 0) < -0.009 && rawUnpaid > 0.009) {
+          creditOffset = Number(Math.min(Math.abs(sup!.payableBalance), rawUnpaid).toFixed(2));
+        }
         const debtDelta =
           target.docType === 'return'
-            ? -Math.max(0, target.totalAmount - target.paidAmount)
+            ? Number((-(target.totalAmount - target.paidAmount)).toFixed(2))
             : rawUnpaid;
         nextSuppliers = prev.suppliers.map((s) =>
           s.id === target.supplierId
             ? {
                 ...s,
-                payableBalance: Number(
-                  Math.max(0, s.payableBalance + debtDelta).toFixed(2)
-                ),
-                prepaidBalance: Number(
-                  Math.max(0, s.prepaidBalance - usedPrepay).toFixed(2)
-                ),
+                payableBalance: Number((s.payableBalance + debtDelta).toFixed(2)),
+                prepaidBalance: Number(Math.max(0, s.prepaidBalance - actualPrepayUsed).toFixed(2)),
               }
             : s
         );
+
+        // Record cash/partial payment or refund into FinanceRecord ledger
+        if (target.paidAmount > 0 && (target.docType === 'inbound' || target.docType === 'return')) {
+          const today = getTodayStr();
+          const isReturn = target.docType === 'return';
+          const prefix = isReturn ? 'TK' : 'FK';
+          const finNo = nextDocSeq(prev.financeRecords, `${prefix}${today.replace(/-/g, '')}`);
+          nextFinanceRecords = [
+            {
+              id: nextUid('fin'),
+              docNo: finNo,
+              type: isReturn ? 'supplier_refund' : 'supplier_pay',
+              partnerId: target.supplierId,
+              partnerName: target.supplierName,
+              date: target.date || today,
+              amount: target.paidAmount,
+              method: 'transfer',
+              handler: target.handler || '采购员',
+              remark: isReturn
+                ? `采购退货单 ${target.docNo} 供应商退现`
+                : `进货单 ${target.docNo} 实付货款`,
+              linkedDocId: target.id,
+              linkedDocNo: target.docNo,
+            },
+            ...nextFinanceRecords,
+          ];
+        }
+      }
+
+      let nextPurchaseDocs = prev.purchaseDocs.map((d) => {
+        if (d.id !== docId) return d;
+        const nextCreditOffset =
+          nextStatus === 'completed' && d.docType === 'inbound' ? creditOffset : d.creditOffsetAmount;
+        const settledTotal = Number(
+          (d.paidAmount + actualPrepayUsed + (nextCreditOffset ?? 0)).toFixed(2)
+        );
+        const nextSettlementMode: PurchaseDocument['settlementMode'] =
+          nextStatus === 'completed' && d.docType === 'inbound'
+            ? settledTotal >= d.totalAmount - 0.009
+              ? 'paid'
+              : settledTotal > 0.009
+                ? 'partial'
+                : 'credit'
+            : d.settlementMode;
+        return {
+          ...d,
+          status: nextStatus,
+          creditOffsetAmount: nextCreditOffset,
+          prepaidUsed: nextStatus === 'completed' ? actualPrepayUsed : d.prepaidUsed,
+          settlementMode: nextSettlementMode,
+          auditor:
+            nextStatus === 'audited' || nextStatus === 'completed'
+              ? d.auditor || '张经理'
+              : nextStatus === 'draft'
+                ? ''
+                : d.auditor,
+        };
+      });
+      if (nextStatus === 'completed' && target.docType === 'return') {
+        const returnCredit = Number(Math.max(0, target.totalAmount - target.paidAmount).toFixed(2));
+        nextPurchaseDocs = allocatePurchaseFifo(nextPurchaseDocs, target.supplierId, returnCredit).docs;
       }
 
       return {
@@ -628,18 +1012,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         products: nextProducts,
         suppliers: nextSuppliers,
         orderRequests: nextOrderRequests,
-        purchaseDocs: prev.purchaseDocs.map((d) =>
-          d.id === docId
-            ? {
-                ...d,
-                status: nextStatus,
-                auditor:
-                  nextStatus === 'audited' || nextStatus === 'completed'
-                    ? d.auditor || '张经理'
-                    : d.auditor,
-              }
-            : d
-        ),
+        financeRecords: nextFinanceRecords,
+        purchaseDocs: nextPurchaseDocs,
       };
     });
 
@@ -653,32 +1027,96 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const saveSalesDoc = (doc: SalesDocument) => {
+    const cleanItems = mergeDuplicateLines(doc.items);
+    const totalAmount = Number(cleanItems.reduce((s, i) => s + i.amount, 0).toFixed(2));
+    const totalCost = Number(
+      cleanItems
+        .reduce((s, i) => s + (i.caseQty * i.packSize + i.looseQty) * i.costPrice, 0)
+        .toFixed(2)
+    );
+    const cleanDoc: SalesDocument = {
+      ...doc,
+      items: cleanItems,
+      totalCases: cleanItems.reduce((s, i) => s + i.caseQty, 0),
+      totalLooseQty: cleanItems.reduce((s, i) => s + i.caseQty * i.packSize + i.looseQty, 0),
+      totalAmount,
+      totalCost,
+      profit: Number((totalAmount - totalCost).toFixed(2)),
+    };
     setState((prev) => {
-      const exists = prev.salesDocs.some((d) => d.id === doc.id);
-      const nextDocs = exists
-        ? prev.salesDocs.map((d) => (d.id === doc.id ? doc : d))
-        : [doc, ...prev.salesDocs];
+      const existing = prev.salesDocs.find((d) => d.id === cleanDoc.id);
+      if (existing && (existing.status === 'completed' || existing.status === 'voided')) {
+        return prev;
+      }
+      const mergedDoc: SalesDocument = existing
+        ? {
+            ...cleanDoc,
+            returnPostedProductIds: existing.returnPostedProductIds,
+            wmsSent: existing.wmsSent,
+            wmsStatus: existing.wmsStatus,
+            wmsDispatcher: existing.wmsDispatcher,
+            wmsDispatchedAt: existing.wmsDispatchedAt,
+            wmsDiff: existing.wmsDiff,
+          }
+        : cleanDoc;
+      const nextDocs = existing
+        ? prev.salesDocs.map((d) => (d.id === cleanDoc.id ? mergedDoc : d))
+        : [mergedDoc, ...prev.salesDocs];
       return { ...prev, salesDocs: nextDocs };
     });
-    showToast(`已保存销售单据 ${doc.docNo}`);
+    showToast(`已保存销售单据 ${cleanDoc.docNo}`);
   };
 
-  const updateSalesStatus = (docId: string, nextStatus: DocStatus) => {
-    setState((prev) => {
-      const target = prev.salesDocs.find((d) => d.id === docId);
-      if (!target || target.status === nextStatus) return prev;
+  const applySalesCompletion = (
+    prev: PersistedState,
+    docId: string,
+    nextStatus: DocStatus
+  ): PersistedState => {
+    const target = prev.salesDocs.find((d) => d.id === docId);
+    if (!target || target.status === nextStatus) return prev;
+    if (target.status === 'completed' || target.status === 'voided') return prev;
+    if (target.docType === 'order' && nextStatus === 'completed') {
+      return prev;
+    }
 
-      let nextProducts = prev.products;
-      let nextCustomers = prev.customers;
-      let nextCustomerPrices = prev.customerPrices;
+    let nextProducts = prev.products;
+    let nextCustomers = prev.customers;
+    let nextCustomerPrices = prev.customerPrices;
+    let nextFinanceRecords = prev.financeRecords;
+    let refreshedItems = target.items;
+    let refreshedTotalCost = target.totalCost;
+    let refreshedProfit = target.profit;
+    let creditOffset = 0;
 
-      if (nextStatus === 'completed' && target.status !== 'completed') {
-        const sign = target.docType === 'return' ? 1 : -1;
-        const targetWh = normalizeWh(target.warehouse);
+    if (nextStatus === 'completed') {
+      const sign = target.docType === 'return' ? 1 : -1;
+      const targetWh = normalizeWh(target.warehouse);
+      const postedIds = new Set(target.returnPostedProductIds ?? []);
+
+      // Aggregate duplicate product lines (skipping lines already posted by WMS return check)
+      const aggDeltaMap = new Map<string, number>();
+      for (const item of target.items) {
+        if (target.docType === 'return' && postedIds.has(item.productId)) continue;
+        const units = (item.caseQty * item.packSize + item.looseQty) * sign;
+        aggDeltaMap.set(item.productId, (aggDeltaMap.get(item.productId) ?? 0) + units);
+      }
+
+      const prodLookup = new Map(prev.products.map((p) => [p.id, p]));
+      refreshedItems = target.items.map((item) => {
+        const latestProd = prodLookup.get(item.productId);
+        return latestProd ? { ...item, costPrice: latestProd.costPrice } : item;
+      });
+      refreshedTotalCost = Number(
+        refreshedItems
+          .reduce((s, i) => s + (i.caseQty * i.packSize + i.looseQty) * i.costPrice, 0)
+          .toFixed(2)
+      );
+      refreshedProfit = Number((target.totalAmount - refreshedTotalCost).toFixed(2));
+
+      if (aggDeltaMap.size > 0) {
         nextProducts = prev.products.map((p) => {
-          const line = target.items.find((i) => i.productId === p.id);
-          if (!line) return p;
-          const deltaUnits = (line.caseQty * line.packSize + line.looseQty) * sign;
+          const deltaUnits = aggDeltaMap.get(p.id);
+          if (!deltaUnits) return p;
           const ws = { ...getWarehouseStocks(p) };
           ws[targetWh] = (ws[targetWh] ?? 0) + deltaUnits;
           const nextTotalStock = sumWhStocks(ws);
@@ -689,58 +1127,145 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             availableStock: nextTotalStock,
           };
         });
-
-        const debtDelta = (target.totalAmount - target.receivedAmount) * (target.docType === 'return' ? -1 : 1);
-        nextCustomers = prev.customers.map((c) =>
-          c.id === target.customerId
-            ? {
-                ...c,
-                receivableBalance: Number(
-                  Math.max(0, c.receivableBalance + debtDelta).toFixed(2)
-                ),
-              }
-            : c
-        );
-
-        // Record customer-specific last wholesale price when outbound/order completes
-        if (target.docType !== 'return' && target.customerId && target.customerId !== 'retail-walkin') {
-          const priceMap = new Map(
-            prev.customerPrices.map((cp) => [`${cp.customerId}::${cp.productId}`, cp])
-          );
-          target.items.forEach((line) => {
-            const key = `${target.customerId}::${line.productId}`;
-            priceMap.set(key, {
-              customerId: target.customerId,
-              productId: line.productId,
-              casePrice: line.casePrice,
-              loosePrice: line.loosePrice,
-              lastDate: target.date,
-              docNo: target.docNo,
-            });
-          });
-          nextCustomerPrices = Array.from(priceMap.values());
-        }
       }
 
+      const cus = prev.customers.find((c) => c.id === target.customerId);
+      const rawUnpaid = Number((target.totalAmount - target.receivedAmount).toFixed(2));
+      if (target.docType !== 'return' && (cus?.receivableBalance ?? 0) < -0.009 && rawUnpaid > 0.009) {
+        creditOffset = Number(Math.min(Math.abs(cus!.receivableBalance), rawUnpaid).toFixed(2));
+      }
+      const debtDelta =
+        (target.totalAmount - target.receivedAmount) * (target.docType === 'return' ? -1 : 1);
+      nextCustomers = prev.customers.map((c) =>
+        c.id === target.customerId
+          ? {
+              ...c,
+              receivableBalance: Number((c.receivableBalance + debtDelta).toFixed(2)),
+            }
+          : c
+      );
+
+      // Write cash/partial receipt or customer refund into FinanceRecord ledger
+      if (target.receivedAmount > 0) {
+        const today = getTodayStr();
+        const isReturn = target.docType === 'return';
+        const prefix = isReturn ? 'XT' : 'SK';
+        const finNo = nextDocSeq(prev.financeRecords, `${prefix}${today.replace(/-/g, '')}`);
+        nextFinanceRecords = [
+          {
+            id: nextUid('fin'),
+            docNo: finNo,
+            type: isReturn ? 'customer_refund' : 'customer_receive',
+            partnerId: target.customerId,
+            partnerName: target.customerName,
+            date: target.date || today,
+            amount: target.receivedAmount,
+            method: target.paymentMethod || 'transfer',
+            handler: target.handler || '收银/业务员',
+            remark: isReturn
+              ? `销售退货单 ${target.docNo} 退现给客户`
+              : target.customerId === 'retail-walkin'
+                ? `零售单 ${target.docNo} 现结收款`
+                : `销售单 ${target.docNo} 实收货款`,
+            linkedDocId: target.id,
+            linkedDocNo: target.docNo,
+          },
+          ...nextFinanceRecords,
+        ];
+      }
+
+      // Record customer-specific last wholesale price when outbound completes (skip 0-amount freebies)
+      if (target.docType !== 'return' && target.customerId && target.customerId !== 'retail-walkin') {
+        const priceMap = new Map(
+          prev.customerPrices.map((cp) => [`${cp.customerId}::${cp.productId}`, cp])
+        );
+        target.items.forEach((line) => {
+          if (line.amount <= 0) return;
+          const unitP = line.loosePrice;
+          const key = `${target.customerId}::${line.productId}`;
+          priceMap.set(key, {
+            customerId: target.customerId,
+            productId: line.productId,
+            casePrice:
+              line.casePrice > 0
+                ? line.casePrice
+                : Number((unitP * (line.packSize || 1)).toFixed(2)),
+            loosePrice: unitP,
+            lastDate: target.date,
+            docNo: target.docNo,
+          });
+        });
+        nextCustomerPrices = Array.from(priceMap.values());
+      }
+    }
+
+    const allReturnProdIds =
+      nextStatus === 'completed' && target.docType === 'return'
+        ? Array.from(new Set([...(target.returnPostedProductIds ?? []), ...target.items.map((i) => i.productId)]))
+        : target.returnPostedProductIds;
+
+    let nextSalesDocs = prev.salesDocs.map((d) => {
+      if (d.id !== docId) return d;
+      const nextCreditOffset =
+        nextStatus === 'completed' && d.docType !== 'return' ? creditOffset : d.creditOffsetAmount;
+      const settledTotal = Number((d.receivedAmount + (nextCreditOffset ?? 0)).toFixed(2));
+      const nextSettlementMode: SalesDocument['settlementMode'] =
+        nextStatus === 'completed' && d.docType !== 'return'
+          ? settledTotal >= d.totalAmount - 0.009
+            ? 'paid'
+            : settledTotal > 0.009
+              ? 'partial'
+              : 'credit'
+          : d.settlementMode;
       return {
-        ...prev,
-        products: nextProducts,
-        customers: nextCustomers,
-        customerPrices: nextCustomerPrices,
-        salesDocs: prev.salesDocs.map((d) =>
-          d.id === docId
-            ? {
-                ...d,
-                status: nextStatus,
-                auditor:
-                  nextStatus === 'audited' || nextStatus === 'completed'
-                    ? d.auditor || '张经理'
-                    : d.auditor,
-              }
-            : d
-        ),
+        ...d,
+        items: refreshedItems,
+        totalCost: refreshedTotalCost,
+        profit: refreshedProfit,
+        creditOffsetAmount: nextCreditOffset,
+        settlementMode: nextSettlementMode,
+        status: nextStatus,
+        returnPostedProductIds: allReturnProdIds,
+        auditor:
+          nextStatus === 'audited' || nextStatus === 'completed'
+            ? d.auditor || '张经理'
+            : nextStatus === 'draft'
+              ? ''
+              : d.auditor,
       };
     });
+    if (nextStatus === 'completed' && target.docType === 'return') {
+      const returnCredit = Number(
+        Math.max(0, target.totalAmount - target.receivedAmount).toFixed(2)
+      );
+      nextSalesDocs = allocateSalesFifo(nextSalesDocs, target.customerId, returnCredit).docs;
+    }
+
+    return {
+      ...prev,
+      products: nextProducts,
+      customers: nextCustomers,
+      customerPrices: nextCustomerPrices,
+      financeRecords: nextFinanceRecords,
+      salesDocs: nextSalesDocs,
+    };
+  };
+
+  const updateSalesStatus = (docId: string, nextStatus: DocStatus) => {
+    const preTarget = state.salesDocs.find((d) => d.id === docId);
+    if (preTarget) {
+      if (preTarget.status === nextStatus) return;
+      if (preTarget.status === 'completed' || preTarget.status === 'voided') {
+        showToast('已过账或已作废的单据不可再变更状态', 'warning');
+        return;
+      }
+      if (preTarget.docType === 'order' && nextStatus === 'completed') {
+        showToast('订货单不能直接出库，请生成销售出仓单', 'warning');
+        return;
+      }
+    }
+
+    setState((prev) => applySalesCompletion(prev, docId, nextStatus));
 
     const labelMap: Record<DocStatus, string> = {
       draft: '草稿',
@@ -752,37 +1277,81 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const addFinanceRecord = (rec: Omit<FinanceRecord, 'id' | 'docNo'>) => {
-    const prefix =
-      rec.type === 'supplier_pay'
-        ? 'FK'
-        : rec.type === 'supplier_prepay'
-        ? 'YF'
-        : 'SK';
-    const docNo = `${prefix}${new Date().toISOString().slice(0, 10).replace(/-/g, '')}${String(
-      state.financeRecords.length + 1
-    ).padStart(2, '0')}`;
-    const record: FinanceRecord = { ...rec, id: `fin-${Date.now()}`, docNo };
-
+    // Pre-validate refunds to avoid overpayment
+    if (rec.type === 'supplier_refund') {
+      const sup = state.suppliers.find((s) => s.id === rec.partnerId);
+      const limit =
+        rec.refundSource === 'prepaid' ? sup?.prepaidBalance ?? 0 : Math.abs(Math.min(0, sup?.payableBalance ?? 0));
+      if (rec.amount > limit + 0.009) {
+        showToast(`退款金额不能超过可退余额 ¥${limit.toFixed(2)}`, 'warning');
+        return;
+      }
+    }
+    if (rec.type === 'customer_refund') {
+      const cus = state.customers.find((c) => c.id === rec.partnerId);
+      const limit = Math.abs(Math.min(0, cus?.receivableBalance ?? 0));
+      if (rec.amount > limit + 0.009) {
+        showToast(`退还金额不能超过多收余额 ¥${limit.toFixed(2)}`, 'warning');
+        return;
+      }
+    }
+    let createdDocNo = '';
     setState((prev) => {
+      const today = rec.date || getTodayStr();
+      const prefix =
+        rec.type === 'supplier_pay'
+          ? 'FK'
+          : rec.type === 'supplier_prepay'
+            ? 'YF'
+            : rec.type === 'supplier_refund'
+              ? 'TK'
+              : rec.type === 'customer_refund'
+                ? 'XT'
+                : 'SK';
+      const docNo = nextDocSeq(prev.financeRecords, `${prefix}${today.replace(/-/g, '')}`);
+      createdDocNo = docNo;
+      const record: FinanceRecord = { ...rec, id: nextUid('fin'), docNo, status: 'active' };
+
       let nextSuppliers = prev.suppliers;
       let nextCustomers = prev.customers;
+      let nextPurchaseDocs = prev.purchaseDocs;
+      let nextSalesDocs = prev.salesDocs;
 
       if (rec.type === 'supplier_pay') {
         nextSuppliers = prev.suppliers.map((s) =>
           s.id === rec.partnerId
-            ? { ...s, payableBalance: Number(Math.max(0, s.payableBalance - rec.amount).toFixed(2)) }
+            ? { ...s, payableBalance: Number((s.payableBalance - rec.amount).toFixed(2)) }
             : s
         );
+        const res = allocatePurchaseFifo(prev.purchaseDocs, rec.partnerId, rec.amount);
+        nextPurchaseDocs = res.docs;
+        record.allocations = res.allocations;
       } else if (rec.type === 'supplier_prepay') {
         nextSuppliers = prev.suppliers.map((s) =>
           s.id === rec.partnerId
             ? { ...s, prepaidBalance: Number((s.prepaidBalance + rec.amount).toFixed(2)) }
             : s
         );
+      } else if (rec.type === 'supplier_refund') {
+        nextSuppliers = prev.suppliers.map((s) => {
+          if (s.id !== rec.partnerId) return s;
+          return rec.refundSource === 'prepaid'
+            ? { ...s, prepaidBalance: Number(Math.max(0, s.prepaidBalance - rec.amount).toFixed(2)) }
+            : { ...s, payableBalance: Number((s.payableBalance + rec.amount).toFixed(2)) };
+        });
       } else if (rec.type === 'customer_receive') {
         nextCustomers = prev.customers.map((c) =>
           c.id === rec.partnerId
-            ? { ...c, receivableBalance: Number(Math.max(0, c.receivableBalance - rec.amount).toFixed(2)) }
+            ? { ...c, receivableBalance: Number((c.receivableBalance - rec.amount).toFixed(2)) }
+            : c
+        );
+        const res = allocateSalesFifo(prev.salesDocs, rec.partnerId, rec.amount);
+        nextSalesDocs = res.docs;
+        record.allocations = res.allocations;
+      } else if (rec.type === 'customer_refund') {
+        nextCustomers = prev.customers.map((c) =>
+          c.id === rec.partnerId
+            ? { ...c, receivableBalance: Number((c.receivableBalance + rec.amount).toFixed(2)) }
             : c
         );
       }
@@ -791,10 +1360,103 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ...prev,
         suppliers: nextSuppliers,
         customers: nextCustomers,
+        purchaseDocs: nextPurchaseDocs,
+        salesDocs: nextSalesDocs,
         financeRecords: [record, ...prev.financeRecords],
       };
     });
-    showToast(`已登记往来单据 ${docNo}（¥${rec.amount.toFixed(2)}）`);
+    showToast(`已登记往来单据 ${createdDocNo}（¥${rec.amount.toFixed(2)}）`);
+  };
+
+  const voidFinanceRecord = (recordId: string) => {
+    const rec = state.financeRecords.find((r) => r.id === recordId);
+    if (!rec || rec.status === 'voided') return;
+    if (rec.type === 'supplier_prepay') {
+      const sup = state.suppliers.find((s) => s.id === rec.partnerId);
+      if ((sup?.prepaidBalance ?? 0) < rec.amount - 0.009) {
+        showToast('该预付款已被进货单抵扣使用，无法直接作废', 'warning');
+        return;
+      }
+    }
+    const targets =
+      rec.allocations && rec.allocations.length > 0
+        ? rec.allocations
+        : rec.linkedDocId
+          ? [{ docId: rec.linkedDocId, amount: rec.amount }]
+          : [];
+    const targetMap = new Map(targets.map((t) => [t.docId, t.amount]));
+    const nowStr = new Date().toLocaleString('zh-CN', { hour12: false });
+
+    setState((prev) => {
+      let nextSuppliers = prev.suppliers;
+      let nextCustomers = prev.customers;
+      let nextPurchaseDocs = prev.purchaseDocs;
+      let nextSalesDocs = prev.salesDocs;
+      const adjSup = (fn: (s: Supplier) => Supplier) => {
+        nextSuppliers = prev.suppliers.map((s) => (s.id === rec.partnerId ? fn(s) : s));
+      };
+      const adjCus = (fn: (c: WholesaleCustomer) => WholesaleCustomer) => {
+        nextCustomers = prev.customers.map((c) => (c.id === rec.partnerId ? fn(c) : c));
+      };
+      const rollbackPurchase = () => {
+        nextPurchaseDocs = prev.purchaseDocs.map((d) => {
+          const amt = targetMap.get(d.id);
+          if (!amt) return d;
+          const newPaid = Number(Math.max(0, d.paidAmount - amt).toFixed(2));
+          const settled = newPaid + (d.prepaidUsed ?? 0) + (d.creditOffsetAmount ?? 0);
+          return {
+            ...d,
+            paidAmount: newPaid,
+            settlementMode:
+              settled >= d.totalAmount - 0.009 ? 'paid' : settled > 0.009 ? 'partial' : 'credit',
+          };
+        });
+      };
+      const rollbackSales = () => {
+        nextSalesDocs = prev.salesDocs.map((d) => {
+          const amt = targetMap.get(d.id);
+          if (!amt) return d;
+          const newRec = Number(Math.max(0, d.receivedAmount - amt).toFixed(2));
+          const settled = newRec + (d.creditOffsetAmount ?? 0);
+          return {
+            ...d,
+            receivedAmount: newRec,
+            settlementMode:
+              settled >= d.totalAmount - 0.009 ? 'paid' : settled > 0.009 ? 'partial' : 'credit',
+          };
+        });
+      };
+
+      if (rec.type === 'supplier_pay') {
+        adjSup((s) => ({ ...s, payableBalance: Number((s.payableBalance + rec.amount).toFixed(2)) }));
+        rollbackPurchase();
+      } else if (rec.type === 'supplier_prepay') {
+        adjSup((s) => ({ ...s, prepaidBalance: Number((s.prepaidBalance - rec.amount).toFixed(2)) }));
+      } else if (rec.type === 'supplier_refund') {
+        if (rec.refundSource === 'prepaid') {
+          adjSup((s) => ({ ...s, prepaidBalance: Number((s.prepaidBalance + rec.amount).toFixed(2)) }));
+        } else {
+          adjSup((s) => ({ ...s, payableBalance: Number((s.payableBalance - rec.amount).toFixed(2)) }));
+        }
+      } else if (rec.type === 'customer_receive') {
+        adjCus((c) => ({ ...c, receivableBalance: Number((c.receivableBalance + rec.amount).toFixed(2)) }));
+        rollbackSales();
+      } else if (rec.type === 'customer_refund') {
+        adjCus((c) => ({ ...c, receivableBalance: Number((c.receivableBalance - rec.amount).toFixed(2)) }));
+      }
+
+      return {
+        ...prev,
+        suppliers: nextSuppliers,
+        customers: nextCustomers,
+        purchaseDocs: nextPurchaseDocs,
+        salesDocs: nextSalesDocs,
+        financeRecords: prev.financeRecords.map((r) =>
+          r.id === recordId ? { ...r, status: 'voided', voidedAt: nowStr } : r
+        ),
+      };
+    });
+    showToast(`流水 ${rec.docNo} 已作废冲销`, 'info');
   };
 
   const settleDocumentCredit: AppContextValue['settleDocumentCredit'] = ({
@@ -804,101 +1466,110 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     method,
     remark,
   }) => {
-    const today = new Date().toISOString().slice(0, 10);
-    if (docKind === 'purchase') {
-      const target = state.purchaseDocs.find((d) => d.id === docId);
-      if (!target) return;
-      const usedPrepay = target.prepaidUsed ?? 0;
-      const remaining = Math.max(0, Number((target.totalAmount - target.paidAmount - usedPrepay).toFixed(2)));
-      const payAmt = Math.min(remaining, Math.max(0, Number(amount.toFixed(2))));
-      if (payAmt <= 0) return;
-      const docNo = `FK${today.replace(/-/g, '')}${String(state.financeRecords.length + 1).padStart(2, '0')}`;
-      const record: FinanceRecord = {
-        id: `fin-${Date.now()}`,
-        docNo,
-        type: 'supplier_pay',
-        partnerId: target.supplierId,
-        partnerName: target.supplierName,
-        date: today,
-        amount: payAmt,
-        method,
-        handler: '出纳小陈',
-        remark: remark.trim() || `结清进货赊账单 ${target.docNo}`,
-        linkedDocId: target.id,
-        linkedDocNo: target.docNo,
-      };
-      setState((prev) => ({
-        ...prev,
-        purchaseDocs: prev.purchaseDocs.map((d) =>
-          d.id === docId
-            ? {
-                ...d,
-                paidAmount: Number((d.paidAmount + payAmt).toFixed(2)),
-                settlementMode:
-                  d.paidAmount + payAmt + (d.prepaidUsed ?? 0) >= d.totalAmount - 0.009
-                    ? 'paid'
-                    : 'partial',
-              }
-            : d
-        ),
-        suppliers: prev.suppliers.map((s) =>
-          s.id === target.supplierId
-            ? {
-                ...s,
-                payableBalance: Number(Math.max(0, s.payableBalance - payAmt).toFixed(2)),
-              }
-            : s
-        ),
-        financeRecords: [record, ...prev.financeRecords],
-      }));
-      showToast(`已核销进货单 ${target.docNo}（付款 ¥${payAmt.toFixed(2)}）`);
-    } else {
-      const target = state.salesDocs.find((d) => d.id === docId);
-      if (!target) return;
-      const remaining = Math.max(0, Number((target.totalAmount - target.receivedAmount).toFixed(2)));
-      const recAmt = Math.min(remaining, Math.max(0, Number(amount.toFixed(2))));
-      if (recAmt <= 0) return;
-      const docNo = `SK${today.replace(/-/g, '')}${String(state.financeRecords.length + 1).padStart(2, '0')}`;
-      const record: FinanceRecord = {
-        id: `fin-${Date.now()}`,
-        docNo,
-        type: 'customer_receive',
-        partnerId: target.customerId,
-        partnerName: target.customerName,
-        date: today,
-        amount: recAmt,
-        method,
-        handler: '出纳小陈',
-        remark: remark.trim() || `收回批发赊账单 ${target.docNo}`,
-        linkedDocId: target.id,
-        linkedDocNo: target.docNo,
-      };
-      setState((prev) => ({
-        ...prev,
-        salesDocs: prev.salesDocs.map((d) =>
-          d.id === docId
-            ? {
-                ...d,
-                receivedAmount: Number((d.receivedAmount + recAmt).toFixed(2)),
-                settlementMode:
-                  d.receivedAmount + recAmt >= d.totalAmount - 0.009 ? 'paid' : 'partial',
-              }
-            : d
-        ),
-        customers: prev.customers.map((c) =>
-          c.id === target.customerId
-            ? {
-                ...c,
-                receivableBalance: Number(Math.max(0, c.receivableBalance - recAmt).toFixed(2)),
-              }
-            : c
-        ),
-        financeRecords: [record, ...prev.financeRecords],
-      }));
-      showToast(`已核销销售单 ${target.docNo}（收款 ¥${recAmt.toFixed(2)}）`);
-    }
+    const today = getTodayStr();
+    let toastMsg = '';
+    setState((prev) => {
+      if (docKind === 'purchase') {
+        const target = prev.purchaseDocs.find((d) => d.id === docId);
+        if (!target) return prev;
+        const remaining = getPurchaseUnpaid(target);
+        const payAmt = Math.min(remaining, Math.max(0, Number(amount.toFixed(2))));
+        if (payAmt <= 0) return prev;
+        const docNo = nextDocSeq(prev.financeRecords, `FK${today.replace(/-/g, '')}`);
+        const record: FinanceRecord = {
+          id: nextUid('fin'),
+          docNo,
+          type: 'supplier_pay',
+          partnerId: target.supplierId,
+          partnerName: target.supplierName,
+          date: today,
+          amount: payAmt,
+          method,
+          handler: '出纳小陈',
+          remark: remark.trim() || `结清进货赊账单 ${target.docNo}`,
+          linkedDocId: target.id,
+          linkedDocNo: target.docNo,
+          status: 'active',
+          allocations: [{ docId: target.id, amount: payAmt }],
+        };
+        toastMsg = `已核销进货单 ${target.docNo}（付款 ¥${payAmt.toFixed(2)}）`;
+        return {
+          ...prev,
+          purchaseDocs: prev.purchaseDocs.map((d) =>
+            d.id === docId
+              ? {
+                  ...d,
+                  paidAmount: Number((d.paidAmount + payAmt).toFixed(2)),
+                  settlementMode:
+                    d.paidAmount + payAmt + (d.prepaidUsed ?? 0) + (d.creditOffsetAmount ?? 0) >=
+                    d.totalAmount - 0.009
+                      ? 'paid'
+                      : 'partial',
+                }
+              : d
+          ),
+          suppliers: prev.suppliers.map((s) =>
+            s.id === target.supplierId
+              ? {
+                  ...s,
+                  payableBalance: Number((s.payableBalance - payAmt).toFixed(2)),
+                }
+              : s
+          ),
+          financeRecords: [record, ...prev.financeRecords],
+        };
+      } else {
+        const target = prev.salesDocs.find((d) => d.id === docId);
+        if (!target) return prev;
+        const remaining = getSalesUnpaid(target);
+        const recAmt = Math.min(remaining, Math.max(0, Number(amount.toFixed(2))));
+        if (recAmt <= 0) return prev;
+        const docNo = nextDocSeq(prev.financeRecords, `SK${today.replace(/-/g, '')}`);
+        const record: FinanceRecord = {
+          id: nextUid('fin'),
+          docNo,
+          type: 'customer_receive',
+          partnerId: target.customerId,
+          partnerName: target.customerName,
+          date: today,
+          amount: recAmt,
+          method,
+          handler: '出纳小陈',
+          remark: remark.trim() || `收回批发赊账单 ${target.docNo}`,
+          linkedDocId: target.id,
+          linkedDocNo: target.docNo,
+          status: 'active',
+          allocations: [{ docId: target.id, amount: recAmt }],
+        };
+        toastMsg = `已核销销售单 ${target.docNo}（收款 ¥${recAmt.toFixed(2)}）`;
+        return {
+          ...prev,
+          salesDocs: prev.salesDocs.map((d) =>
+            d.id === docId
+              ? {
+                  ...d,
+                  receivedAmount: Number((d.receivedAmount + recAmt).toFixed(2)),
+                  settlementMode:
+                    d.receivedAmount + recAmt + (d.creditOffsetAmount ?? 0) >= d.totalAmount - 0.009
+                      ? 'paid'
+                      : 'partial',
+                }
+              : d
+          ),
+          customers: prev.customers.map((c) =>
+            c.id === target.customerId
+              ? {
+                  ...c,
+                  receivableBalance: Number((c.receivableBalance - recAmt).toFixed(2)),
+                }
+              : c
+          ),
+          financeRecords: [record, ...prev.financeRecords],
+        };
+      }
+    });
+    if (toastMsg) showToast(toastMsg);
   };
-
   const addSupplier = (s: Omit<Supplier, 'id'>) => {
     const rec: Supplier = { ...s, id: `sup-${Date.now()}` };
     setState((prev) => ({ ...prev, suppliers: [rec, ...prev.suppliers] }));
@@ -932,17 +1603,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const full: StocktakeRecord = {
       ...record,
       warehouse: wh,
-      id: `st-${Date.now()}`,
+      id: nextUid('st'),
       createdAt: new Date().toISOString(),
     };
+    const actualByProd = new Map<string, number>();
+    record.items.forEach((it) => {
+      actualByProd.set(it.productId, it.actualQty);
+    });
     setState((prev) => ({
       ...prev,
       // Only adjust the target warehouse's quantity; NEVER alter unified costPrice or sales profit
       products: prev.products.map((p) => {
-        const hit = record.items.find((i) => i.productId === p.id);
-        if (!hit) return p;
+        const actualQty = actualByProd.get(p.id);
+        if (actualQty === undefined) return p;
         const ws = { ...getWarehouseStocks(p) };
-        ws[wh] = hit.actualQty;
+        ws[wh] = actualQty;
         const total = sumWhStocks(ws);
         return { ...p, warehouseStocks: ws, stock: total, availableStock: total };
       }),
@@ -958,14 +1633,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   ) => {
     const fromWh = normalizeWh(record.fromWarehouse);
     const toWh = normalizeWh(record.toWarehouse);
+    if (fromWh === toWh) {
+      showToast('调出仓与调入仓不能相同', 'warning');
+      return;
+    }
     const { autoBalanceItems, ...cleanRecord } = record;
+
+    // Aggregate duplicate product lines if present
+    const qtyByProd = new Map<string, { name: string; qty: number }>();
+    for (const it of cleanRecord.items) {
+      const prevIt = qtyByProd.get(it.productId);
+      if (prevIt) {
+        qtyByProd.set(it.productId, { name: it.name, qty: prevIt.qty + it.qty });
+      } else {
+        qtyByProd.set(it.productId, { name: it.name, qty: it.qty });
+      }
+    }
 
     setState((prev) => {
       const autoStItems: StocktakeRecord['items'] = [];
       const enrichedItems: TransferRecord['items'] = [];
 
       const nextProducts = prev.products.map((p) => {
-        const hit = cleanRecord.items.find((i) => i.productId === p.id);
+        const hit = qtyByProd.get(p.id);
         if (!hit) return p;
         const ws = { ...getWarehouseStocks(p) };
         const fromBefore = ws[fromWh] ?? 0;
@@ -974,7 +1664,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         let autoBalancedQty = 0;
         let effectiveFromBefore = fromBefore;
         const desiredAfter = autoBalanceItems?.[p.id];
-        if (desiredAfter !== undefined && desiredAfter !== null && hit.qty > fromBefore) {
+        const shortfall = hit.qty - fromBefore;
+        const packSize = parsePackSize(p.packSpec);
+        if (
+          desiredAfter !== undefined &&
+          desiredAfter !== null &&
+          shortfall > 0 &&
+          shortfall < packSize &&
+          shortfall <= 5
+        ) {
           const targetBefore = hit.qty + desiredAfter;
           autoBalancedQty = targetBefore - fromBefore;
           effectiveFromBefore = targetBefore;
@@ -996,6 +1694,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const total = sumWhStocks(ws);
 
         enrichedItems.push({
+          productId: p.id,
           ...hit,
           autoBalancedQty: autoBalancedQty > 0 ? autoBalancedQty : undefined,
           fromBefore,
@@ -1058,17 +1757,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const prod = state.products.find((p) => p.id === productId);
     const sup = state.suppliers.find((s) => s.id === supplierId);
     if (!prod || !sup) return;
-    const m = prod.packSpec.match(/(\d+)$/);
-    const packSize = m ? Math.max(1, Number(m[1])) : 1;
+    const packSize = parsePackSize(prod.packSpec);
     const totalUnits = caseQty * packSize + looseQty;
     const unitCost = prod.latestLooseCost || prod.costPrice || 0;
-    const now = new Date();
-    const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(
-      now.getDate()
-    ).padStart(2, '0')}`;
+    const today = getTodayStr();
     const req: OrderRequest = {
-      id: `or-${Date.now()}`,
-      reqNo: `DH${today.replace(/-/g, '')}${String(state.orderRequests.length + 1).padStart(2, '0')}`,
+      id: nextUid('or'),
+      reqNo: nextDocSeq(state.orderRequests.map((r) => ({ docNo: r.reqNo })), `DH${today.replace(/-/g, '')}`),
       productId: prod.id,
       productCode: prod.productCode,
       productName: prod.name,
@@ -1406,7 +2101,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const newTasks: PickTask[] = [];
     docIds.forEach((docId, idx) => {
       const doc = state.salesDocs.find((d) => d.id === docId);
-      if (!doc || doc.wmsSent) return;
+      if (
+        !doc ||
+        doc.wmsSent ||
+        doc.docType !== 'outbound' ||
+        doc.status !== 'audited'
+      ) {
+        return;
+      }
       const lines: PickTaskLine[] = [];
 
       doc.items.forEach((item) => {
@@ -1446,18 +2148,34 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             });
           }
         } else {
-          lines.push({
-            id: `ptl-${Date.now()}-${idx}-${item.id}`,
-            productId: item.productId,
-            productCode: item.productCode,
-            name: item.name,
-            packSpec: item.packSpec,
-            binLocation: bin,
-            unitType: item.caseQty > 0 ? '整件' : '散件',
-            expectedQty: item.caseQty > 0 ? item.caseQty : item.looseQty,
-            pickedQty: 0,
-            shortageQty: 0,
-          });
+          const totalUnits = item.caseQty * item.packSize + item.looseQty;
+          if (item.caseQty > 0 && item.looseQty > 0) {
+            lines.push({
+              id: nextUid('ptl'),
+              productId: item.productId,
+              productCode: item.productCode,
+              name: item.name,
+              packSpec: item.packSpec,
+              binLocation: bin,
+              unitType: '散件',
+              expectedQty: totalUnits,
+              pickedQty: 0,
+              shortageQty: 0,
+            });
+          } else {
+            lines.push({
+              id: nextUid('ptl'),
+              productId: item.productId,
+              productCode: item.productCode,
+              name: item.name,
+              packSpec: item.packSpec,
+              binLocation: bin,
+              unitType: item.caseQty > 0 ? '整件' : '散件',
+              expectedQty: item.caseQty > 0 ? item.caseQty : item.looseQty,
+              pickedQty: 0,
+              shortageQty: 0,
+            });
+          }
         }
       });
 
@@ -1468,7 +2186,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const seq = String(state.pickTasks.length + newTasks.length + 1).padStart(2, '0');
       newTasks.push({
         id: `pt-${Date.now()}-${idx}`,
-        taskNo: `JH${new Date().toISOString().slice(0, 10).replace(/-/g, '')}${seq}`,
+        taskNo: `JH${getTodayStr().replace(/-/g, '')}${seq}`,
         salesDocId: doc.id,
         salesDocNo: doc.docNo,
         customerName: doc.customerName,
@@ -1482,10 +2200,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
     });
 
+    if (newTasks.length === 0) {
+      showToast('所选单据均为草稿、作废、退货或已下发状态，无可用拣货单', 'warning');
+      return;
+    }
+    const dispatchedIds = new Set(newTasks.map((t) => t.salesDocId));
     setState((prev) => ({
       ...prev,
       salesDocs: prev.salesDocs.map((d) =>
-        docIds.includes(d.id)
+        dispatchedIds.has(d.id)
           ? {
               ...d,
               wmsSent: true,
@@ -1576,21 +2299,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (!task) return;
     const nowStr = new Date().toLocaleString('zh-CN', { hour12: false });
     const actualMap = new Map(checkedLines.map((c) => [c.lineId, c.actualQty]));
+    const toBaseUnits = (l: PickTaskLine, qty: number) =>
+      l.unitType === '整件' ? qty * parsePackSize(l.packSpec) : qty;
 
-    const totalExpected = task.lines.reduce((s, l) => s + l.expectedQty, 0);
+    const totalExpected = task.lines.reduce((s, l) => s + toBaseUnits(l, l.expectedQty), 0);
     const totalActual = task.lines.reduce(
-      (s, l) => s + (actualMap.get(l.id) ?? l.pickedQty),
+      (s, l) => s + toBaseUnits(l, actualMap.get(l.id) ?? l.pickedQty),
       0
     );
     const diffQty = totalActual - totalExpected;
-    const seq = String(state.wmsChecks.filter((c) => c.prefix === 'PG').length + 1).padStart(
-      2,
-      '0'
-    );
-    const packNo = `PG${new Date().toISOString().slice(0, 10).replace(/-/g, '')}${seq}`;
+    const todayCompact = getTodayStr().replace(/-/g, '');
+    const packNo = nextPgNo(state.wmsChecks, state.stagingItems, todayCompact);
+    const totalCasesOnly = task.lines
+      .filter((l) => l.unitType === '整件')
+      .reduce((s, l) => s + (actualMap.get(l.id) ?? l.pickedQty), 0);
+    const stagingCaseCount = totalCasesOnly > 0 ? totalCasesOnly : Math.max(1, toteCodes.length);
 
     const checkRec: WmsCheckRecord = {
-      id: `chk-${Date.now()}`,
+      id: nextUid('chk'),
       checkNo: packNo,
       prefix: 'PG',
       sourceDocNo: task.salesDocNo,
@@ -1608,20 +2334,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const sourceSales = state.salesDocs.find((d) => d.id === task.salesDocId);
     const stagingRec: StagingItem = {
-      id: `stg-${Date.now()}`,
+      id: nextUid('stg'),
       packNo,
       salesDocId: task.salesDocId,
       salesDocNo: task.salesDocNo,
       customerName: task.customerName,
       route: task.route,
       toteCodes,
-      totalCases: totalActual,
-      packedCases: totalActual,
-      stagedCases: totalActual,
+      totalCases: stagingCaseCount,
+      packedCases: stagingCaseCount,
+      stagedCases: stagingCaseCount,
       handler: sourceSales?.handler ?? '李业务',
       maker: sourceSales?.maker ?? '林晓',
       remark: note.trim() || sourceSales?.remark || '',
-      salesDate: sourceSales?.date ?? new Date().toISOString().slice(0, 10),
+      salesDate: sourceSales?.date ?? getTodayStr(),
       stagedAt: nowStr,
       status: 'staged',
     };
@@ -1629,7 +2355,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setState((prev) => ({
       ...prev,
       pickTasks: prev.pickTasks.map((t) =>
-        t.id === taskId ? { ...t, status: 'checked', totalBoxes: Math.max(1, toteCodes.length) } : t
+        t.id === taskId
+          ? {
+              ...t,
+              status: 'checked',
+              totalBoxes: Math.max(1, toteCodes.length),
+              lines: t.lines.map((l) => ({
+                ...l,
+                checkedQty: actualMap.get(l.id) ?? l.pickedQty,
+              })),
+            }
+          : t
       ),
       salesDocs: prev.salesDocs.map((d) =>
         d.id === task.salesDocId
@@ -1656,6 +2392,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const voidOutboundCheck = (checkId: string) => {
     const rec = state.wmsChecks.find((c) => c.id === checkId);
     if (!rec || rec.status === 'voided') return;
+    if (rec.prefix !== 'PG') {
+      showToast('仅出货复核单(PG)支持作废冲销', 'warning');
+      return;
+    }
+    const stg = state.stagingItems.find((s) => s.packNo === rec.checkNo);
+    if (stg?.status === 'shipped') {
+      showToast('该打包单已装车发货，禁止作废复核，请走销售退货流程', 'warning');
+      return;
+    }
     const nowStr = new Date().toLocaleString('zh-CN', { hour12: false });
     setState((prev) => ({
       ...prev,
@@ -1664,7 +2409,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ),
       stagingItems: prev.stagingItems.filter((s) => s.packNo !== rec.checkNo),
       pickTasks: prev.pickTasks.map((t) =>
-        t.salesDocNo === rec.sourceDocNo ? { ...t, status: 'to_check' } : t
+        t.salesDocNo === rec.sourceDocNo && t.status === 'checked'
+          ? { ...t, status: 'to_check' }
+          : t
+      ),
+      salesDocs: prev.salesDocs.map((d) =>
+        d.docNo === rec.sourceDocNo ? { ...d, wmsStatus: 'checking' } : d
       ),
       toteBoxes: prev.toteBoxes.map((tb) =>
         rec.toteCodes.includes(tb.code)
@@ -1719,41 +2469,164 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const confirmStagingShip = (stagingId: string, driver: string) => {
     const item = state.stagingItems.find((s) => s.id === stagingId);
-    if (!item) return;
+    if (!item || item.status !== 'staged') return;
     const nowStr = new Date().toLocaleString('zh-CN', { hour12: false });
-    setState((prev) => ({
-      ...prev,
-      stagingItems: prev.stagingItems.map((s) =>
-        s.id === stagingId ? { ...s, status: 'shipped', driver: driver || '配送司机' } : s
-      ),
-      salesDocs: prev.salesDocs.map((d) =>
-        d.id === item.salesDocId ? { ...d, wmsStatus: 'delivered' } : d
-      ),
-      toteBoxes: prev.toteBoxes.map((tb) =>
-        item.toteCodes.includes(tb.code)
-          ? { ...tb, status: 'in_transit', updatedAt: nowStr }
-          : tb
-      ),
-    }));
-    showToast(`打包单 ${item.packNo} 已装车出库`);
+    setState((prev) => {
+      let preparedPrev = prev;
+      const doc = prev.salesDocs.find((d) => d.id === item.salesDocId);
+      const checkedTasks = prev.pickTasks.filter(
+        (t) => t.salesDocId === item.salesDocId && t.status === 'checked'
+      );
+
+      const hasLineDiff = checkedTasks.some((t) =>
+        t.lines.some((l) => (l.checkedQty ?? l.pickedQty) !== l.expectedQty)
+      );
+
+      if (doc && doc.status !== 'completed' && ((doc.wmsDiff ?? 0) !== 0 || hasLineDiff) && checkedTasks.length > 0) {
+        const actualUnitsMap = new Map<string, number>();
+        checkedTasks.forEach((t) => {
+          t.lines.forEach((l) => {
+            const actual = l.checkedQty ?? l.pickedQty;
+            const ps = parsePackSize(l.packSpec);
+            const units = l.unitType === '整件' ? actual * ps : actual;
+            actualUnitsMap.set(l.productId, (actualUnitsMap.get(l.productId) ?? 0) + units);
+          });
+        });
+
+        const lastIndexByProd = new Map<string, number>();
+        doc.items.forEach((line, idx) => lastIndexByProd.set(line.productId, idx));
+
+        const remainMap = new Map(actualUnitsMap);
+        const updatedItems = doc.items.map((line, idx) => {
+          if (!remainMap.has(line.productId)) return line;
+          const ps = line.packSize || 1;
+          const origUnits = line.caseQty * ps + line.looseQty;
+          const remain = remainMap.get(line.productId) ?? 0;
+          const isLast = lastIndexByProd.get(line.productId) === idx;
+          const allocUnits = isLast ? remain : Math.min(origUnits, remain);
+          remainMap.set(line.productId, Math.max(0, remain - allocUnits));
+
+          const nextCaseQty = ps > 1 ? Math.floor(allocUnits / ps) : allocUnits;
+          const nextLooseQty = ps > 1 ? allocUnits % ps : 0;
+          const gross = nextCaseQty * line.casePrice + nextLooseQty * line.loosePrice;
+          const rate = Math.min(100, Math.max(0, line.discount)) / 100;
+          const amount = Number((gross * rate).toFixed(2));
+          const discountAmount = Number((gross - amount).toFixed(2));
+          return {
+            ...line,
+            caseQty: nextCaseQty,
+            looseQty: nextLooseQty,
+            amount,
+            discountAmount,
+          };
+        });
+
+        const totalCases = updatedItems.reduce((s, i) => s + i.caseQty, 0);
+        const totalLooseQty = updatedItems.reduce(
+          (s, i) => s + i.caseQty * (i.packSize || 1) + i.looseQty,
+          0
+        );
+        const totalAmount = Number(updatedItems.reduce((s, i) => s + i.amount, 0).toFixed(2));
+        const totalCost = Number(
+          updatedItems
+            .reduce((s, i) => s + (i.caseQty * (i.packSize || 1) + i.looseQty) * i.costPrice, 0)
+            .toFixed(2)
+        );
+        const profit = Number((totalAmount - totalCost).toFixed(2));
+        const receivedAmount = doc.receivedAmount;
+
+        preparedPrev = {
+          ...prev,
+          salesDocs: prev.salesDocs.map((d) =>
+            d.id === doc.id
+              ? {
+                  ...d,
+                  items: updatedItems,
+                  totalCases,
+                  totalLooseQty,
+                  totalAmount,
+                  totalCost,
+                  profit,
+                  receivedAmount,
+                }
+              : d
+          ),
+        };
+      }
+
+      // If the linked salesDoc was only audited/draft when dispatched to WMS, post it on shipment!
+      const nextState = applySalesCompletion(preparedPrev, item.salesDocId, 'completed');
+      return {
+        ...nextState,
+        stagingItems: nextState.stagingItems.map((s) =>
+          s.id === stagingId ? { ...s, status: 'shipped', driver: driver || '配送司机' } : s
+        ),
+        salesDocs: nextState.salesDocs.map((d) =>
+          d.id === item.salesDocId ? { ...d, wmsStatus: 'delivered' } : d
+        ),
+        toteBoxes: nextState.toteBoxes.map((tb) =>
+          item.toteCodes.includes(tb.code)
+            ? { ...tb, status: 'in_transit', updatedAt: nowStr }
+            : tb
+        ),
+      };
+    });
+    showToast(`打包单 ${item.packNo} 已装车出库并同步销售过账`);
   };
 
   const returnStagingItem = (stagingId: string) => {
     const item = state.stagingItems.find((s) => s.id === stagingId);
-    if (!item) return;
+    if (!item || item.status !== 'shipped') return;
     const nowStr = new Date().toLocaleString('zh-CN', { hour12: false });
-    setState((prev) => ({
-      ...prev,
-      stagingItems: prev.stagingItems.map((s) =>
-        s.id === stagingId ? { ...s, status: 'returned' } : s
-      ),
-      toteBoxes: prev.toteBoxes.map((tb) =>
-        item.toteCodes.includes(tb.code)
-          ? { ...tb, status: 'to_return', updatedAt: nowStr }
-          : tb
-      ),
-    }));
-    showToast(`打包单 ${item.packNo} 已标记配送退回`, 'warning');
+    const srcDoc = state.salesDocs.find((d) => d.id === item.salesDocId);
+    const shouldGenerateReturnDraft = srcDoc?.status === 'completed';
+
+    setState((prev) => {
+      const src = prev.salesDocs.find((d) => d.id === item.salesDocId);
+      let nextSalesDocs = prev.salesDocs;
+      if (src && src.status === 'completed') {
+        const today = getTodayStr();
+        const retNo = nextDocSeq(prev.salesDocs, `XT${today.replace(/-/g, '')}`);
+        const draftReturnDoc: SalesDocument = {
+          ...src,
+          id: nextUid('xs'),
+          docNo: retNo,
+          docType: 'return',
+          date: today,
+          status: 'draft',
+          settlementMode: 'credit',
+          receivedAmount: 0,
+          auditor: '',
+          wmsSent: false,
+          wmsStatus: 'none',
+          wmsDispatcher: undefined,
+          wmsDispatchedAt: undefined,
+          wmsDiff: undefined,
+          returnPostedProductIds: undefined,
+          remark: `配送拒收退回（原单 ${src.docNo}）`,
+          items: src.items.map((l) => ({ ...l, id: nextUid('line') })),
+        };
+        nextSalesDocs = [draftReturnDoc, ...prev.salesDocs];
+      }
+
+      return {
+        ...prev,
+        salesDocs: nextSalesDocs,
+        stagingItems: prev.stagingItems.map((s) =>
+          s.id === stagingId ? { ...s, status: 'returned' } : s
+        ),
+        toteBoxes: prev.toteBoxes.map((tb) =>
+          item.toteCodes.includes(tb.code)
+            ? { ...tb, status: 'to_return', updatedAt: nowStr }
+            : tb
+        ),
+      };
+    });
+    if (shouldGenerateReturnDraft) {
+      showToast('已标记配送退回，并自动生成退货单草稿，请前往批发销售/退货复核核销', 'warning');
+    } else {
+      showToast(`打包单 ${item.packNo} 已标记配送退回`, 'warning');
+    }
   };
 
   const submitReturnCheck = (data: {
@@ -1768,20 +2641,39 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }) => {
     const prod = state.products.find((p) => p.id === data.productId);
     if (!prod) return;
+    const matchedReturnDocPre = state.salesDocs.find(
+      (d) => d.docNo === data.returnDocNo && d.docType === 'return' && d.status !== 'voided'
+    );
+    if (!matchedReturnDocPre) {
+      showToast(`未找到有效的销售退货单「${data.returnDocNo}」，禁止无单入库`, 'warning');
+      return;
+    }
+    const existingRh = state.wmsChecks.some(
+      (c) =>
+        c.prefix === 'RH' &&
+        c.status === 'active' &&
+        c.sourceDocNo === data.returnDocNo &&
+        c.productId === prod.id
+    );
+    if (existingRh) {
+      showToast(`退货单 ${data.returnDocNo} 的「${prod.name}」已复核过，禁止重复登记！`, 'warning');
+      return;
+    }
     const nowStr = new Date().toLocaleString('zh-CN', { hour12: false });
     const seq = String(state.wmsChecks.filter((c) => c.prefix === 'RH').length + 1).padStart(
       2,
       '0'
     );
-    const checkNo = `RH${new Date().toISOString().slice(0, 10).replace(/-/g, '')}${seq}`;
+    const checkNo = `RH${getTodayStr().replace(/-/g, '')}${seq}`;
     const actualTotal = data.qualifiedQty + data.defectiveQty;
     const diffQty = actualTotal - data.expectedQty;
 
     const checkRec: WmsCheckRecord = {
-      id: `chk-${Date.now()}`,
+      id: nextUid('chk'),
       checkNo,
       prefix: 'RH',
       sourceDocNo: data.returnDocNo,
+      productId: prod.id,
       customerName: data.customerName,
       operator: data.operator,
       role: '卸货',
@@ -1796,44 +2688,70 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         `合格上架 ${data.qualifiedQty}，次品封箱 ${data.defectiveQty}`,
     };
 
-    const newDiffs: ReturnDiffRecord[] = [];
-    if (diffQty !== 0 || data.defectiveQty > 0) {
-      newDiffs.push({
-        id: `rd-${Date.now()}`,
-        checkNo,
-        returnDocNo: data.returnDocNo,
-        customerName: data.customerName,
-        productCode: prod.productCode,
-        barcode: prod.barcode,
-        productName: prod.name,
-        warehouseName: prod.defaultWarehouse || '总仓',
-        maker: '林晓',
-        checker: data.operator,
-        expectedQty: data.expectedQty,
-        qualifiedQty: data.qualifiedQty,
-        defectiveQty: data.defectiveQty,
-        diffQty,
-        resolution: 'pending',
-        stocktakeGenerated: false,
-        createdAt: nowStr,
-      });
-    }
+    setState((prev) => {
+      const matchedReturnDoc = prev.salesDocs.find(
+        (d) => d.docNo === data.returnDocNo && d.docType === 'return'
+      );
+      const targetWh = normalizeWh(matchedReturnDoc?.warehouse || prod.defaultWarehouse);
+      const alreadyPosted = matchedReturnDoc?.returnPostedProductIds?.includes(prod.id) ?? false;
+      const stockDelta = alreadyPosted
+        ? data.qualifiedQty - data.expectedQty
+        : data.qualifiedQty;
 
-    setState((prev) => ({
-      ...prev,
-      products: prev.products.map((p) =>
-        p.id === prod.id
-          ? {
-              ...p,
-              stock: p.stock + data.qualifiedQty,
-              availableStock: p.availableStock + data.qualifiedQty,
-            }
-          : p
-      ),
-      wmsChecks: [checkRec, ...prev.wmsChecks],
-      returnDiffs: [...newDiffs, ...prev.returnDiffs],
-    }));
-    showToast(`退货复核单 ${checkNo} 已提交，合格品已回库`);
+      const newDiffs: ReturnDiffRecord[] = [];
+      if (diffQty !== 0 || data.defectiveQty > 0) {
+        newDiffs.push({
+          id: nextUid('rd'),
+          checkNo,
+          returnDocNo: data.returnDocNo,
+          customerName: data.customerName,
+          productCode: prod.productCode,
+          barcode: prod.barcode,
+          productName: prod.name,
+          warehouseName: targetWh,
+          maker: '林晓',
+          checker: data.operator,
+          expectedQty: data.expectedQty,
+          qualifiedQty: data.qualifiedQty,
+          defectiveQty: data.defectiveQty,
+          diffQty,
+          resolution: 'pending',
+          stocktakeGenerated: false,
+          createdAt: nowStr,
+        });
+      }
+
+      return {
+        ...prev,
+        products: prev.products.map((p) => {
+          if (p.id !== prod.id || stockDelta === 0) return p;
+          const ws = { ...getWarehouseStocks(p) };
+          ws[targetWh] = (ws[targetWh] ?? 0) + stockDelta;
+          const total = sumWhStocks(ws);
+          return {
+            ...p,
+            warehouseStocks: ws,
+            stock: total,
+            availableStock: total,
+          };
+        }),
+        salesDocs: matchedReturnDoc
+          ? prev.salesDocs.map((d) =>
+              d.id === matchedReturnDoc.id
+                ? {
+                    ...d,
+                    returnPostedProductIds: Array.from(
+                      new Set([...(d.returnPostedProductIds ?? []), prod.id])
+                    ),
+                  }
+                : d
+            )
+          : prev.salesDocs,
+        wmsChecks: [checkRec, ...prev.wmsChecks],
+        returnDiffs: [...newDiffs, ...prev.returnDiffs],
+      };
+    });
+    showToast(`退货复核单 ${checkNo} 已提交，库存已按合格品实收数同步`);
   };
 
   const resolveReturnDiff = (
@@ -1841,12 +2759,37 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     resolution: ReturnDiffRecord['resolution'],
     note: string
   ) => {
-    setState((prev) => ({
-      ...prev,
-      returnDiffs: prev.returnDiffs.map((d) =>
-        d.id === diffId ? { ...d, resolution, resolvedNote: note } : d
-      ),
-    }));
+    setState((prev) => {
+      const diff = prev.returnDiffs.find((d) => d.id === diffId);
+      let nextCustomers = prev.customers;
+      let financeAdjusted = diff?.financeAdjusted;
+      if (diff && resolution === 'customer_short' && !diff.financeAdjusted) {
+        const shortQty = Math.max(0, diff.expectedQty - (diff.qualifiedQty + diff.defectiveQty));
+        const retDoc = prev.salesDocs.find(
+          (d) => d.docNo === diff.returnDocNo && d.docType === 'return'
+        );
+        const prodRef = prev.products.find((p) => p.productCode === diff.productCode);
+        const line = retDoc?.items.find((i) => i.productId === prodRef?.id);
+        const lineUnits = line ? line.caseQty * (line.packSize || 1) + line.looseQty : 0;
+        const unitPrice = line && lineUnits > 0 ? line.amount / lineUnits : 0;
+        if (retDoc && retDoc.status === 'completed' && shortQty > 0 && unitPrice > 0) {
+          const chargeBack = Number((shortQty * unitPrice).toFixed(2));
+          nextCustomers = prev.customers.map((c) =>
+            c.id === retDoc.customerId
+              ? { ...c, receivableBalance: Number((c.receivableBalance + chargeBack).toFixed(2)) }
+              : c
+          );
+          financeAdjusted = true;
+        }
+      }
+      return {
+        ...prev,
+        customers: nextCustomers,
+        returnDiffs: prev.returnDiffs.map((d) =>
+          d.id === diffId ? { ...d, resolution, resolvedNote: note, financeAdjusted } : d
+        ),
+      };
+    });
     showToast('退货差异已定性并回写记录');
   };
 
@@ -1956,13 +2899,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const cancelPickTasks = (taskIds: string[]) => {
-    setState((prev) => ({
-      ...prev,
-      pickTasks: prev.pickTasks.map((t) =>
-        taskIds.includes(t.id) ? { ...t, status: 'voided' } : t
-      ),
-    }));
-    showToast('已取消选中拣货任务', 'warning');
+    const checkedIds = state.pickTasks
+      .filter((t) => taskIds.includes(t.id) && t.status === 'checked')
+      .map((t) => t.id);
+    if (checkedIds.length > 0) {
+      showToast('已复核打包的任务不可直接取消，请先作废对应复核单(PG)', 'warning');
+      taskIds = taskIds.filter((id) => !checkedIds.includes(id));
+      if (taskIds.length === 0) return;
+    }
+    setState((prev) => {
+      const nextPickTasks = prev.pickTasks.map((t) =>
+        taskIds.includes(t.id) ? { ...t, status: 'voided' as const } : t
+      );
+      const affectedSalesIds = new Set(
+        prev.pickTasks.filter((t) => taskIds.includes(t.id)).map((t) => t.salesDocId)
+      );
+      const stillActiveSalesIds = new Set(
+        nextPickTasks.filter((t) => t.status !== 'voided').map((t) => t.salesDocId)
+      );
+      return {
+        ...prev,
+        pickTasks: nextPickTasks,
+        salesDocs: prev.salesDocs.map((d) =>
+          affectedSalesIds.has(d.id) && !stillActiveSalesIds.has(d.id)
+            ? { ...d, wmsSent: false, wmsStatus: 'none' }
+            : d
+        ),
+      };
+    });
+    showToast('已取消选中拣货任务，对应销售单已解锁', 'warning');
   };
 
   const batchAssignPickTasks = (taskIds: string[], assignee: string) => {
@@ -2073,65 +3038,141 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       showToast('请选择尚未生成盘点单的差异记录', 'warning');
       return;
     }
-    const stocktakeNo = `PD${new Date().toISOString().slice(0, 10).replace(/-/g, '')}${String(
-      state.stocktakes.length + 1
-    ).padStart(2, '0')}`;
-    const prodMap = new Map(state.products.map((p) => [p.productCode, p]));
-    const stItems = targets.map((d) => {
-      const prod = prodMap.get(d.productCode);
-      const sysQty = prod?.stock ?? d.expectedQty;
-      const actualQty = Math.max(0, sysQty + d.diffQty);
-      return {
-        productId: prod?.id ?? d.id,
-        productCode: d.productCode,
-        name: d.productName,
-        systemQty: sysQty,
-        actualQty,
-        diff: d.diffQty,
-        costDiff: Number((d.diffQty * (prod?.costPrice ?? 0)).toFixed(2)),
-      };
+
+    const groupedByWh = new Map<string, ReturnDiffRecord[]>();
+    targets.forEach((d) => {
+      const wh = normalizeWh(d.warehouseName);
+      const list = groupedByWh.get(wh) ?? [];
+      list.push(d);
+      groupedByWh.set(wh, list);
     });
-    const newRecord: StocktakeRecord = {
-      id: `st-${Date.now()}`,
-      createdAt: new Date().toISOString(),
-      warehouse: targets[0].warehouseName || '总仓',
-      items: stItems,
-      totalDiffValue: Number(stItems.reduce((s, i) => s + i.costDiff, 0).toFixed(2)),
-      note: `退货复核差异自动生成 (${stocktakeNo})`,
-    };
+
+    const todayCompact = getTodayStr().replace(/-/g, '');
+    const prodMap = new Map(state.products.map((p) => [p.productCode, p]));
+    const createdRecords: StocktakeRecord[] = [];
+    const diffNoMap = new Map<string, string>();
+    let seqOffset = state.stocktakes.length;
+
+    groupedByWh.forEach((whDiffs, wh) => {
+      seqOffset += 1;
+      const stocktakeNo = `PD${todayCompact}${String(seqOffset).padStart(2, '0')}`;
+      const stItems = whDiffs.map((d) => {
+        diffNoMap.set(d.id, stocktakeNo);
+        const prod = prodMap.get(d.productCode);
+        const currentBook = prod ? (getWarehouseStocks(prod)[wh] ?? 0) : 0;
+        const lossQty = d.qualifiedQty - d.expectedQty;
+        return {
+          productId: prod?.id ?? d.id,
+          productCode: d.productCode,
+          name: d.productName,
+          systemQty: currentBook - lossQty,
+          actualQty: currentBook,
+          diff: lossQty,
+          costDiff: Number((lossQty * (prod?.costPrice ?? 0)).toFixed(2)),
+        };
+      });
+
+      createdRecords.push({
+        id: nextUid('st'),
+        createdAt: new Date().toISOString(),
+        warehouse: wh,
+        items: stItems,
+        totalDiffValue: Number(stItems.reduce((s, i) => s + i.costDiff, 0).toFixed(2)),
+        note: `退货复核差异损益归档 (${stocktakeNo}，库存已于复核时同步)`,
+        mode: 'manual',
+      });
+    });
+
     setState((prev) => ({
       ...prev,
-      stocktakes: [newRecord, ...prev.stocktakes],
+      stocktakes: [...createdRecords, ...prev.stocktakes],
       returnDiffs: prev.returnDiffs.map((d) =>
-        diffIds.includes(d.id)
-          ? { ...d, stocktakeGenerated: true, stocktakeNo }
+        diffNoMap.has(d.id)
+          ? { ...d, stocktakeGenerated: true, stocktakeNo: diffNoMap.get(d.id) }
           : d
       ),
     }));
-    showToast(`已生成盘点单 ${stocktakeNo} 并同步至库存盘点记录`);
+    showToast(`已按仓生成 ${createdRecords.length} 张退货差异损益盘点单`);
   };
 
   const batchCompleteReviewDocs = (salesDocNos: string[]) => {
     if (salesDocNos.length === 0) return;
-    setState((prev) => ({
-      ...prev,
-      pickTasks: prev.pickTasks.map((t) =>
-        salesDocNos.includes(t.salesDocNo)
-          ? {
-              ...t,
-              status: 'checked',
-              lines: t.lines.map((l) => ({
-                ...l,
-                pickedQty: l.pickedQty || l.expectedQty,
-              })),
-            }
-          : t
-      ),
-      salesDocs: prev.salesDocs.map((d) =>
-        salesDocNos.includes(d.docNo) ? { ...d, wmsStatus: 'staged' } : d
-      ),
-    }));
-    showToast(`已批量完成 ${salesDocNos.length} 笔单据复核`);
+    const nowStr = new Date().toLocaleString('zh-CN', { hour12: false });
+    const todayCompact = getTodayStr().replace(/-/g, '');
+    setState((prev) => {
+      const existingStagedDocNos = new Set(prev.stagingItems.map((s) => s.salesDocNo));
+      const newStaging: StagingItem[] = [];
+      const newChecks: WmsCheckRecord[] = [];
+      salesDocNos.forEach((docNo) => {
+        if (existingStagedDocNos.has(docNo)) return;
+        const doc = prev.salesDocs.find((d) => d.docNo === docNo);
+        if (!doc || doc.docType !== 'outbound' || doc.status === 'draft' || doc.status === 'voided') return;
+        const cust = prev.customers.find((c) => c.id === doc.customerId);
+        const packNo = nextPgNo(
+          [...newChecks, ...prev.wmsChecks],
+          [...newStaging, ...prev.stagingItems],
+          todayCompact
+        );
+        const casesCount = doc.totalCases || 1;
+        newStaging.push({
+          id: nextUid('stg'),
+          packNo,
+          salesDocId: doc.id,
+          salesDocNo: doc.docNo,
+          customerName: doc.customerName,
+          route: cust?.route || '未分配路线',
+          toteCodes: [],
+          totalCases: casesCount,
+          packedCases: casesCount,
+          stagedCases: casesCount,
+          handler: '复核员',
+          maker: doc.maker || '林晓',
+          remark: '批量复核入暂存仓',
+          salesDate: doc.date,
+          stagedAt: nowStr,
+          status: 'staged',
+        });
+        newChecks.push({
+          id: nextUid('chk'),
+          checkNo: packNo,
+          prefix: 'PG',
+          sourceDocNo: doc.docNo,
+          customerName: doc.customerName,
+          operator: '复核员',
+          role: '复核',
+          createdAt: nowStr,
+          totalExpected: doc.totalLooseQty || casesCount,
+          totalActual: doc.totalLooseQty || casesCount,
+          diffQty: 0,
+          toteCodes: [],
+          status: 'active',
+          note: '批量复核入暂存仓',
+        });
+      });
+
+      return {
+        ...prev,
+        pickTasks: prev.pickTasks.map((t) =>
+          salesDocNos.includes(t.salesDocNo) && t.status !== 'voided'
+            ? {
+                ...t,
+                status: 'checked',
+                lines: t.lines.map((l) => ({
+                  ...l,
+                  pickedQty: l.pickedQty || l.expectedQty,
+                  checkedQty: l.checkedQty ?? (l.pickedQty || l.expectedQty),
+                })),
+              }
+            : t
+        ),
+        salesDocs: prev.salesDocs.map((d) =>
+          salesDocNos.includes(d.docNo) ? { ...d, wmsStatus: 'staged' } : d
+        ),
+        wmsChecks: [...newChecks, ...prev.wmsChecks],
+        stagingItems: [...newStaging, ...prev.stagingItems],
+      };
+    });
+    showToast(`已批量完成 ${salesDocNos.length} 笔单据复核并进入暂存仓`);
   };
 
   return (
@@ -2168,6 +3209,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         confirmOrderRequest,
         startOrderPrepaymentConfirm,
         settleDocumentCredit,
+        voidFinanceRecord,
         rejectOrderRequest,
         jumpToPurchaseFromOrder,
         toasts,

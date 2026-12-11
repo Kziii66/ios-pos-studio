@@ -11,13 +11,14 @@ import {
   XCircle,
 } from 'lucide-react';
 import { WAREHOUSES } from '../data/seedData';
-import { useApp } from '../store/AppContext';
+import { getWarehouseStocks, useApp } from '../store/AppContext';
 import type {
   BillLineItem,
   CustomerProductPrice,
   DocStatus,
   WholesaleProduct,
 } from '../types';
+import { getTodayStr } from '../utils/dateHelper';
 import { exportBillToXlsx, parsePackSize } from '../utils/xlsxHelper';
 import { playScanBeep, playSuccessChime } from '../utils/sound';
 import { IosDateInput } from './IosDateInput';
@@ -51,6 +52,7 @@ export interface DualGridBillingProps {
   settlementMode?: 'credit' | 'paid' | 'partial';
   settledNowAmount?: number;
   availablePrepaid?: number;
+  creditOffsetAmount?: number;
   usePrepaid?: boolean;
   onChangeSettlement?: (patch: {
     settlementMode?: 'credit' | 'paid' | 'partial';
@@ -70,20 +72,19 @@ export interface DualGridBillingProps {
   onNewDoc: () => void;
   onSave: () => void;
   onAudit: () => void;
+  onUnaudit?: () => void;
   onComplete: () => void;
   onVoid: () => void;
 }
 
 export function recalcLine(item: BillLineItem): BillLineItem {
-  const totalUnits = item.caseQty * item.packSize + item.looseQty;
-  const gross = totalUnits * item.loosePrice;
+  const gross = item.caseQty * item.casePrice + item.looseQty * item.loosePrice;
   const rate = Math.min(100, Math.max(0, item.discount)) / 100;
   const amount = Number((gross * rate).toFixed(2));
   const discountAmount = Number((gross - amount).toFixed(2));
-  const discountedUnitPrice = Number((item.loosePrice * rate).toFixed(2));
+  const discountedUnitPrice = Number((item.loosePrice * rate).toFixed(4));
   return {
     ...item,
-    casePrice: Number((item.loosePrice * item.packSize).toFixed(2)),
     amount,
     discountAmount,
     discountedUnitPrice,
@@ -122,14 +123,14 @@ export function productToBillLine(
     loosePrice,
     discount: 100,
     discountAmount: 0,
-    discountedUnitPrice: casePrice,
+    discountedUnitPrice: loosePrice,
     amount: casePrice,
     origin: '',
     commissionable: mode === 'wholesale',
     stockQty: p.stock,
     availableStock: p.availableStock,
     costPrice: p.costPrice,
-    batchNo: `B${new Date().toISOString().slice(2, 10).replace(/-/g, '')}`,
+    batchNo: `B${getTodayStr().slice(2).replace(/-/g, '')}`,
   });
 }
 
@@ -162,6 +163,7 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
   settlementMode = 'credit',
   settledNowAmount = 0,
   availablePrepaid = 0,
+  creditOffsetAmount = 0,
   usePrepaid = false,
   onChangeSettlement,
   onChangeHeader,
@@ -169,6 +171,7 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
   onNewDoc,
   onSave,
   onAudit,
+  onUnaudit,
   onComplete,
   onVoid,
 }) => {
@@ -177,8 +180,22 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
   const [barcodeInput, setBarcodeInput] = useState('');
   const [keyword, setKeyword] = useState('');
 
-  const isLocked = status === 'completed' || status === 'voided' || wmsLocked;
+  const isTerminalLocked = status === 'completed' || status === 'voided' || wmsLocked;
+  const isFormLocked = status !== 'draft' || wmsLocked;
+  const isLocked = isFormLocked;
+  const hasZeroQtyLine = items.some((i) => i.caseQty <= 0 && i.looseQty <= 0);
+  const hasLowDiscountLine = items.some((i) => i.discount > 0 && i.discount < 50);
+  const billTotalAmount = Number(items.reduce((s, i) => s + i.amount, 0).toFixed(2));
   const currentPartner = partners.find((p) => p.id === partnerId);
+  const isReturnDoc = docTitle.includes('退货');
+  const completeActionLabel =
+    mode === 'purchase'
+      ? isReturnDoc
+        ? '完成退货出库'
+        : '完成入库'
+      : isReturnDoc
+        ? '完成退货入库'
+        : '完成出库';
 
   const customerPriceMap = useMemo(() => {
     if (mode !== 'wholesale') return new Map<string, CustomerProductPrice>();
@@ -193,7 +210,10 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
     const q = keyword.trim().toLowerCase();
     const bc = barcodeInput.trim().toLowerCase();
     return products.filter((p) => {
-      const matchWh = filterWarehouse === '全部' || p.defaultWarehouse === filterWarehouse;
+      const matchWh =
+        filterWarehouse === '全部' ||
+        (getWarehouseStocks(p)[filterWarehouse] ?? 0) > 0 ||
+        p.defaultWarehouse === filterWarehouse;
       const matchBc =
         !bc ||
         p.barcode.toLowerCase().includes(bc) ||
@@ -216,7 +236,9 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
       return;
     }
     playScanBeep(soundEnabled);
-    const existingIdx = items.findIndex((i) => i.productId === p.id);
+    const existingIdx = items.findIndex(
+      (i) => i.productId === p.id && i.discount > 0 && (i.casePrice > 0 || i.loosePrice > 0)
+    );
     if (existingIdx >= 0) {
       const updated = items.map((item, idx) =>
         idx === existingIdx
@@ -261,9 +283,9 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
         if (item.id !== lineId) return item;
         const next = { ...item, ...patch };
         // Auto-sync casePrice <-> loosePrice when packSize > 1
-        if (patch.casePrice !== undefined && next.packSize > 1) {
-          next.loosePrice = Number((patch.casePrice / next.packSize).toFixed(2));
-        } else if (patch.loosePrice !== undefined && next.packSize > 1) {
+        if (patch.casePrice !== undefined && next.packSize >= 1) {
+          next.loosePrice = Number((patch.casePrice / next.packSize).toFixed(4));
+        } else if (patch.loosePrice !== undefined && next.packSize >= 1) {
           next.casePrice = Number((patch.loosePrice * next.packSize).toFixed(2));
         }
         return recalcLine(next);
@@ -305,31 +327,67 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
             <Save className="h-3.5 w-3.5" />
             保存单据
           </button>
+          {status === 'audited' && onUnaudit ? (
+            <button
+              type="button"
+              disabled={wmsLocked}
+              onClick={onUnaudit}
+              className="ios-press flex items-center gap-1.5 rounded-[10px] bg-[#FF9500]/15 px-3 py-1.5 text-[12.5px] font-semibold text-[#C97000] hover:bg-[#FF9500]/22 disabled:opacity-35"
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              反审核
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={status !== 'draft' || items.length === 0 || hasZeroQtyLine || wmsLocked}
+              onClick={() => {
+                if (
+                  hasLowDiscountLine &&
+                  !window.confirm('存在折扣低于 5 折（<50%）的商品行，请确认是否误将 8 折输成了 8？确定继续审核？')
+                ) {
+                  return;
+                }
+                onAudit();
+              }}
+              className="ios-press flex items-center gap-1.5 rounded-[10px] bg-[#5856D6]/12 px-3 py-1.5 text-[12.5px] font-semibold text-[#5856D6] hover:bg-[#5856D6]/20 disabled:opacity-35"
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              审核
+            </button>
+          )}
           <button
             type="button"
-            disabled={status !== 'draft' || items.length === 0}
-            onClick={onAudit}
-            className="ios-press flex items-center gap-1.5 rounded-[10px] bg-[#5856D6]/12 px-3 py-1.5 text-[12.5px] font-semibold text-[#5856D6] hover:bg-[#5856D6]/20 disabled:opacity-35"
-          >
-            <ShieldCheck className="h-3.5 w-3.5" />
-            审核
-          </button>
-          <button
-            type="button"
-            disabled={isLocked || items.length === 0}
+            disabled={isTerminalLocked || items.length === 0 || hasZeroQtyLine}
             onClick={() => {
+              if (
+                hasLowDiscountLine &&
+                !window.confirm('存在折扣低于 5 折（<50%）的商品行，请确认是否误将 8 折输成了 8？确定继续过账？')
+              ) {
+                return;
+              }
+              if (
+                !window.confirm(
+                  `确认${completeActionLabel}？\n单号：${docNo}\n往来单位：${currentPartner?.name ?? '未指定'}\n合计金额：¥${billTotalAmount.toFixed(2)}`
+                )
+              ) {
+                return;
+              }
               playSuccessChime(soundEnabled);
               onComplete();
             }}
             className="ios-press flex items-center gap-1.5 rounded-[10px] bg-[#34C759] px-3.5 py-1.5 text-[12.5px] font-semibold text-white shadow-xs disabled:opacity-35"
           >
             <CheckCircle2 className="h-3.5 w-3.5" />
-            {mode === 'purchase' ? '完成入库' : '完成出库'}
+            {completeActionLabel}
           </button>
           <button
             type="button"
-            disabled={isLocked}
-            onClick={onVoid}
+            disabled={isTerminalLocked}
+            onClick={() => {
+              if (!window.confirm(`确定要作废单据 ${docNo} 吗？作废后不可恢复。`)) return;
+              onVoid();
+            }}
             className="ios-press flex items-center gap-1.5 rounded-[10px] bg-[#FF3B30]/10 px-3 py-1.5 text-[12.5px] font-medium text-[#FF3B30] hover:bg-[#FF3B30]/18 disabled:opacity-35"
           >
             <XCircle className="h-3.5 w-3.5" />
@@ -338,7 +396,7 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
         </div>
 
         <div className="flex items-center gap-2">
-          {wmsLocked && (
+          {wmsLocked && status !== 'completed' && (
             <span className="rounded-full bg-[#FF9500]/15 px-2.5 py-1 text-[11.5px] font-semibold text-[#C97000]">
               已送单锁定 · 仓储作业中
             </span>
@@ -497,7 +555,7 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
                   );
           const creditRemaining = Math.max(
             0,
-            Number((totalAmt - prepayUsed - effectivePaidNow).toFixed(2))
+            Number((totalAmt - prepayUsed - creditOffsetAmount - effectivePaidNow).toFixed(2))
           );
           return (
             <div className="col-span-2 md:col-span-3 xl:col-span-4 flex flex-wrap items-center justify-between gap-2.5 border-t border-black/[0.06] pt-2 text-[12px]">
@@ -506,9 +564,16 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
                 <div className="flex items-center rounded-[8px] bg-[#F2F2F7] p-0.5">
                   {(
                     [
-                      { id: 'credit', label: '全额赊账' },
-                      { id: 'partial', label: mode === 'purchase' ? '部分实付' : '部分实收' },
-                      { id: 'paid', label: '全额现结' },
+                      { id: 'credit', label: isReturnDoc ? '全额抵扣欠款' : '全额赊账' },
+                      {
+                        id: 'partial',
+                        label: isReturnDoc
+                          ? '部分退现'
+                          : mode === 'purchase'
+                            ? '部分实付'
+                            : '部分实收',
+                      },
+                      { id: 'paid', label: isReturnDoc ? '全额退现' : '全额现结' },
                     ] as const
                   ).map((opt) => (
                     <button
@@ -530,7 +595,7 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
                 {settlementMode === 'partial' && (
                   <div className="flex items-center gap-1.5">
                     <span className="text-[#8E8E93]">
-                      {mode === 'purchase' ? '本次实付 ¥' : '本次实收 ¥'}
+                      {isReturnDoc ? '本次退现 ¥' : mode === 'purchase' ? '本次实付 ¥' : '本次实收 ¥'}
                     </span>
                     <input
                       type="number"
@@ -568,6 +633,11 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
                 {prepayUsed > 0 && (
                   <span className="rounded-full bg-[#5856D6]/10 px-2.5 py-0.5 text-[11px] font-semibold text-[#5856D6]">
                     预付抵扣 ¥{prepayUsed.toFixed(2)}
+                  </span>
+                )}
+                {creditOffsetAmount > 0 && (
+                  <span className="rounded-full bg-[#007AFF]/10 px-2.5 py-0.5 text-[11px] font-semibold text-[#007AFF]">
+                    余款冲抵 ¥{creditOffsetAmount.toFixed(2)}
                   </span>
                 )}
                 {creditRemaining > 0 ? (
@@ -638,7 +708,7 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
                   {mode === 'purchase' ? '最新进价' : '批发单价'}
                 </th>
                 <th className="px-3 py-2 font-medium">型号</th>
-                <th className="px-3 py-2 font-medium text-right">库存数</th>
+                <th className="px-3 py-2 font-medium text-right">{warehouse}库存 / 总库存</th>
                 <th className="px-3 py-2 font-medium text-right">可用库存</th>
                 <th className="px-3 py-2 font-medium">店内码(T21)</th>
                 <th className="px-3 py-2 font-medium text-right">上次单价</th>
@@ -692,7 +762,9 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
                         p.stock <= p.minStock ? 'text-[#FF9500]' : 'text-[#1C1C1E]'
                       }`}
                     >
-                      {p.stock}
+                      <span className="text-[#007AFF]">{getWarehouseStocks(p)[warehouse] ?? 0}</span>
+                      <span className="mx-0.5 text-[#AEAEB2]">/</span>
+                      <span>{p.stock}</span>
                     </td>
                     <td className="px-3 py-2 text-right tabular-nums text-[#8E8E93]">
                       {p.availableStock}
@@ -750,8 +822,9 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
                   <th className="px-3 py-2 font-medium">型号</th>
                   <th className="px-3 py-2 font-medium text-right">数量(件)</th>
                   <th className="px-3 py-2 font-medium text-right">散数</th>
+                  <th className="px-3 py-2 font-medium text-right">件价(¥)</th>
                   <th className="px-3 py-2 font-medium text-right">
-                    {mode === 'purchase' ? '进货价格(¥)' : '单价(¥)'}
+                    {mode === 'purchase' ? '散进价(¥)' : '散单价(¥)'}
                   </th>
                   <th className="px-3 py-2 font-medium text-right">折扣(%)</th>
                   <th className="px-3 py-2 font-medium text-right">金额(¥)</th>
@@ -781,7 +854,9 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
                         disabled={isLocked}
                         value={line.caseQty}
                         onChange={(e) =>
-                          updateLine(line.id, { caseQty: Math.max(0, Number(e.target.value) || 0) })
+                          updateLine(line.id, {
+                            caseQty: Math.max(0, Math.floor(Number(e.target.value) || 0)),
+                          })
                         }
                         className="w-16 rounded-[7px] border border-black/10 bg-[#F9F9FB] px-2 py-1 text-right font-semibold tabular-nums text-[#007AFF] outline-none focus:border-[#007AFF] focus:bg-white"
                       />
@@ -793,9 +868,23 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
                         disabled={isLocked}
                         value={line.looseQty}
                         onChange={(e) =>
-                          updateLine(line.id, { looseQty: Math.max(0, Number(e.target.value) || 0) })
+                          updateLine(line.id, {
+                            looseQty: Math.max(0, Math.floor(Number(e.target.value) || 0)),
+                          })
                         }
                         className="w-14 rounded-[7px] border border-black/10 bg-[#F9F9FB] px-2 py-1 text-right tabular-nums outline-none focus:border-[#007AFF] focus:bg-white"
+                      />
+                    </td>
+                    <td className="px-2 py-1.5 text-right">
+                      <input
+                        type="number"
+                        step="0.01"
+                        disabled={isLocked}
+                        value={line.casePrice}
+                        onChange={(e) =>
+                          updateLine(line.id, { casePrice: Math.max(0, Number(e.target.value) || 0) })
+                        }
+                        className="w-20 rounded-[7px] border border-black/10 bg-[#F9F9FB] px-2 py-1 text-right font-semibold tabular-nums outline-none focus:border-[#007AFF] focus:bg-white"
                       />
                     </td>
                     <td className="px-2 py-1.5 text-right">
@@ -829,8 +918,17 @@ export const DualGridBilling: React.FC<DualGridBillingProps> = ({
                     <td className="px-3 py-1.5 text-right tabular-nums text-[#FF9500]">
                       {line.discountAmount > 0 ? `-¥${line.discountAmount.toFixed(2)}` : '0.00'}
                     </td>
-                    <td className="px-3 py-1.5 text-right tabular-nums text-[#8E8E93]">
+                    <td
+                      className={`px-3 py-1.5 text-right tabular-nums ${
+                        mode === 'wholesale' && line.amount > 0 && line.discountedUnitPrice < line.costPrice
+                          ? 'font-bold text-[#FF3B30]'
+                          : 'text-[#8E8E93]'
+                      }`}
+                    >
                       ¥{line.discountedUnitPrice.toFixed(2)}
+                      {mode === 'wholesale' && line.amount > 0 && line.discountedUnitPrice < line.costPrice && (
+                        <span className="ml-1 rounded bg-[#FF3B30]/12 px-1 py-0.5 text-[10px]">亏</span>
+                      )}
                     </td>
                     <td className="px-3 py-1.5 text-right tabular-nums text-[#8E8E93]">
                       {line.stockQty}

@@ -1,15 +1,16 @@
 import React, { useMemo, useState } from 'react';
 import { Download, Pencil, Search } from 'lucide-react';
-import { useApp } from '../store/AppContext';
+import { normalizeWh, useApp } from '../store/AppContext';
 import type {
   BillLineItem,
   PaymentMethod,
   SalesDocType,
   SalesDocument,
 } from '../types';
-import { DualGridBilling } from '../components/DualGridBilling';
+import { DualGridBilling, recalcLine } from '../components/DualGridBilling';
 import { IosModal } from '../components/IosModal';
 import { WholesaleReportsView } from '../components/WholesaleReportsView';
+import { getTodayStr } from '../utils/dateHelper';
 import { exportRowsToXlsx } from '../utils/reportHelper';
 import { parsePackSize } from '../utils/xlsxHelper';
 
@@ -58,18 +59,16 @@ export const WholesalePage: React.FC = () => {
 
   const initialDoc = salesDocs[0];
   const [docNo, setDocNo] = useState(
-    initialDoc?.docNo ?? `PFXS${new Date().toISOString().slice(0, 10).replace(/-/g, '')}001`
+    initialDoc?.docNo ?? `PFXS${getTodayStr().replace(/-/g, '')}001`
   );
-  const [date, setDate] = useState(
-    initialDoc?.date ?? new Date().toISOString().slice(0, 10)
-  );
+  const [date, setDate] = useState(initialDoc?.date ?? getTodayStr());
   const [deliveryDate, setDeliveryDate] = useState(
-    initialDoc?.deliveryDate ?? new Date().toISOString().slice(0, 10)
+    initialDoc?.deliveryDate ?? getTodayStr()
   );
   const [customerId, setCustomerId] = useState(
     initialDoc?.customerId ?? customers[0]?.id ?? ''
   );
-  const [warehouse, setWarehouse] = useState(initialDoc?.warehouse ?? 'B区塑料玻璃仓');
+  const [warehouse, setWarehouse] = useState(() => normalizeWh(initialDoc?.warehouse));
   const [handler, setHandler] = useState(initialDoc?.handler ?? '李业务');
   const [payOption, setPayOption] = useState('挂账月结');
   const [remark, setRemark] = useState(initialDoc?.remark ?? '');
@@ -91,39 +90,59 @@ export const WholesalePage: React.FC = () => {
   const activeCustomer = customers.find((c) => c.id === customerId);
 
   const loadDocument = (doc: SalesDocument) => {
+    const mode =
+      doc.settlementMode ??
+      (doc.receivedAmount >= doc.totalAmount
+        ? 'paid'
+        : doc.receivedAmount > 0
+          ? 'partial'
+          : 'credit');
+    const restoredPayOption =
+      mode === 'credit'
+        ? '挂账月结'
+        : doc.paymentMethod === 'wechat'
+          ? '微信现结'
+          : doc.paymentMethod === 'alipay'
+            ? '支付宝现结'
+            : doc.paymentMethod === 'cash'
+              ? '现金现结'
+              : '对公转账';
+
     setEditingDocId(doc.id);
     setDocType(doc.docType);
     setDocNo(doc.docNo);
     setDate(doc.date);
     setDeliveryDate(doc.deliveryDate);
     setCustomerId(doc.customerId);
-    setWarehouse(doc.warehouse);
+    setWarehouse(normalizeWh(doc.warehouse));
     setHandler(doc.handler);
+    setPayOption(restoredPayOption);
     setRemark(doc.remark);
     setItems(doc.items);
-    setSettlementMode(
-      doc.settlementMode ??
-        (doc.receivedAmount >= doc.totalAmount
-          ? 'paid'
-          : doc.receivedAmount > 0
-            ? 'partial'
-            : 'credit')
-    );
+    setSettlementMode(mode);
     setReceivedAmountInput(doc.receivedAmount);
     setView('workbench');
   };
 
   const createNewDocument = (type: SalesDocType = docType) => {
+    if (
+      view === 'workbench' &&
+      currentStatus === 'draft' &&
+      items.length > 0 &&
+      !window.confirm('当前单据尚未保存/过账，新建或切换将清空已选商品，确定继续？')
+    ) {
+      return;
+    }
     const meta = DOC_TYPE_META[type];
     const seq = String(salesDocs.length + 1).padStart(3, '0');
-    const today = new Date().toISOString().slice(0, 10);
+    const today = getTodayStr();
     setEditingDocId(`sd-${Date.now()}`);
     setDocType(type);
     setDocNo(`${meta.prefix}${today.replace(/-/g, '')}${seq}`);
     setDate(today);
     setDeliveryDate(today);
     setCustomerId(customers[0]?.id ?? '');
-    setWarehouse('B区塑料玻璃仓');
+    setWarehouse('总仓');
     setHandler('李业务');
     setPayOption('挂账月结');
     setRemark('');
@@ -329,6 +348,7 @@ export const WholesalePage: React.FC = () => {
             maker="林晓"
             auditor={currentDocRecord?.auditor ?? ''}
             wmsLocked={Boolean(currentDocRecord?.wmsSent)}
+            creditOffsetAmount={currentDocRecord?.creditOffsetAmount ?? 0}
             items={items}
             settlementMode={settlementMode}
             settledNowAmount={receivedAmountInput}
@@ -344,14 +364,44 @@ export const WholesalePage: React.FC = () => {
             onChangeHeader={(patch) => {
               if (patch.date !== undefined) setDate(patch.date);
               if (patch.deliveryDate !== undefined) setDeliveryDate(patch.deliveryDate);
-              if (patch.partnerId !== undefined) setCustomerId(patch.partnerId);
+              if (patch.partnerId !== undefined && patch.partnerId !== customerId) {
+                const newCid = patch.partnerId;
+                setCustomerId(newCid);
+                if (
+                  items.length > 0 &&
+                  window.confirm('已切换客户，是否按新客户的历史价/标准批发价刷新下方已选商品单价？')
+                ) {
+                  const newPriceMap = new Map(
+                    customerPrices
+                      .filter((cp) => cp.customerId === newCid)
+                      .map((cp) => [cp.productId, cp])
+                  );
+                  const prodMap = new Map(products.map((p) => [p.id, p]));
+                  setItems((prevItems) =>
+                    prevItems.map((line) => {
+                      const hit = newPriceMap.get(line.productId);
+                      const prod = prodMap.get(line.productId);
+                      if (!prod) return line;
+                      const nextCasePrice = hit?.casePrice ?? prod.wholesaleCasePrice;
+                      const nextLoosePrice = hit?.loosePrice ?? prod.wholesaleLoosePrice;
+                      return recalcLine({
+                        ...line,
+                        casePrice: nextCasePrice,
+                        loosePrice: nextLoosePrice,
+                      });
+                    })
+                  );
+                }
+              }
               if (patch.warehouse !== undefined) setWarehouse(patch.warehouse);
               if (patch.handler !== undefined) setHandler(patch.handler);
               if (patch.invoiceOrPayValue !== undefined) {
                 setPayOption(patch.invoiceOrPayValue);
-                setSettlementMode(
-                  patch.invoiceOrPayValue === '挂账月结' ? 'credit' : 'paid'
-                );
+                if (patch.invoiceOrPayValue === '挂账月结') {
+                  setSettlementMode('credit');
+                } else if (settlementMode === 'credit') {
+                  setSettlementMode('paid');
+                }
               }
               if (patch.remark !== undefined) setRemark(patch.remark);
             }}
@@ -359,6 +409,7 @@ export const WholesalePage: React.FC = () => {
             onNewDoc={() => createNewDocument(docType)}
             onSave={handleSave}
             onAudit={handleAudit}
+            onUnaudit={() => editingDocId && updateSalesStatus(editingDocId, 'draft')}
             onComplete={handleComplete}
             onVoid={handleVoid}
           />

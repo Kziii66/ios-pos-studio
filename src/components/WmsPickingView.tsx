@@ -107,7 +107,7 @@ export const WmsPickingView: React.FC = () => {
 
   const dispatchableDocs = useMemo(() => {
     return salesDocs.filter((d) => {
-      if ((d.status !== 'audited' && d.status !== 'completed') || d.wmsSent || d.docType === 'return') {
+      if (d.docType !== 'outbound' || d.status !== 'audited' || d.wmsSent) {
         return false;
       }
       if (dispStart && d.date < dispStart) return false;
@@ -591,6 +591,9 @@ export const WmsPickingView: React.FC = () => {
       {/* === 2. 批量送单 (Screenshot 2: Multi-filter + 全选/全清 + 合计 + 送单) === */}
       {sub === 'dispatch' && (
         <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-hidden">
+          <div className="rounded-[10px] bg-[#007AFF]/8 px-3 py-1.5 text-[12px] text-[#007AFF]">
+            仅显示已审核、未出库的销售出仓单；客户自提/门市直出请直接点「完成出库」，无需进入送单。
+          </div>
           <div className="ios-card grid grid-cols-2 gap-2 px-4 py-2.5 text-[12px] sm:grid-cols-4 lg:grid-cols-6">
             <div className="flex items-center gap-1.5">
               <span className="shrink-0 text-[#8E8E93]">下单起</span>

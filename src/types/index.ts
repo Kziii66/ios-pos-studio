@@ -127,7 +127,9 @@ export interface PurchaseDocument {
   totalAmount: number;
   paidAmount: number;
   prepaidUsed?: number;
+  creditOffsetAmount?: number;
   settlementMode?: 'credit' | 'paid' | 'partial';
+  linkedOrderRequestIds?: string[];
 }
 
 export type SalesDocType = 'order' | 'outbound' | 'return';
@@ -162,12 +164,19 @@ export interface SalesDocument {
   wmsDispatcher?: string;
   wmsDispatchedAt?: string;
   wmsDiff?: number;
+  creditOffsetAmount?: number;
+  returnPostedProductIds?: string[];
 }
 
 export interface FinanceRecord {
   id: string;
   docNo: string;
-  type: 'supplier_pay' | 'supplier_prepay' | 'customer_receive';
+  type:
+    | 'supplier_pay'
+    | 'supplier_prepay'
+    | 'supplier_refund'
+    | 'customer_receive'
+    | 'customer_refund';
   partnerId: string;
   partnerName: string;
   date: string;
@@ -177,6 +186,10 @@ export interface FinanceRecord {
   remark: string;
   linkedDocId?: string;
   linkedDocNo?: string;
+  status?: 'active' | 'voided';
+  voidedAt?: string;
+  refundSource?: 'payable' | 'prepaid';
+  allocations?: Array<{ docId: string; amount: number }>;
 }
 
 export interface StocktakeRecord {
@@ -248,6 +261,7 @@ export interface PickTaskLine {
   unitType: '整件' | '散件';
   expectedQty: number;
   pickedQty: number;
+  checkedQty?: number;
   shortageQty: number;
   shortageReason?: string;
 }
@@ -357,6 +371,7 @@ export interface WmsCheckRecord {
   checkNo: string;
   prefix: 'PG' | 'RH' | 'PH';
   sourceDocNo: string;
+  productId?: string;
   customerName: string;
   operator: string;
   role: WmsRole;
@@ -413,6 +428,7 @@ export interface ReturnDiffRecord {
   resolvedNote?: string;
   stocktakeGenerated?: boolean;
   stocktakeNo?: string;
+  financeAdjusted?: boolean;
   createdAt: string;
 }
 
@@ -440,6 +456,7 @@ export interface OrderRequest {
   deadlineDate?: string;
   linkedPurchaseDocNo?: string;
   paymentRegistered?: boolean;
+  receivedUnits?: number;
 }
 
 export type PendingFinancePreset = {

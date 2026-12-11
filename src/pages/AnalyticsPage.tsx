@@ -77,9 +77,18 @@ export const AnalyticsPage: React.FC = () => {
   const kpi = useMemo(() => {
     const validSales = salesDocs.filter((d) => d.status !== 'voided');
     const validPurchases = purchaseDocs.filter((d) => d.status !== 'voided');
-    const salesTotal = validSales.reduce((s, d) => s + d.totalAmount, 0);
-    const salesProfit = validSales.reduce((s, d) => s + d.profit, 0);
-    const purchaseTotal = validPurchases.reduce((s, d) => s + d.totalAmount, 0);
+    const salesTotal = validSales.reduce(
+      (s, d) => s + d.totalAmount * (d.docType === 'return' ? -1 : 1),
+      0
+    );
+    const salesProfit = validSales.reduce(
+      (s, d) => s + d.profit * (d.docType === 'return' ? -1 : 1),
+      0
+    );
+    const purchaseTotal = validPurchases.reduce(
+      (s, d) => s + d.totalAmount * (d.docType === 'return' ? -1 : 1),
+      0
+    );
     const inventoryValue = products.reduce((s, p) => s + p.stock * p.costPrice, 0);
     const margin = salesTotal > 0 ? (salesProfit / salesTotal) * 100 : 0;
     return { salesTotal, salesProfit, purchaseTotal, inventoryValue, margin };
@@ -91,7 +100,8 @@ export const AnalyticsPage: React.FC = () => {
     purchaseDocs
       .filter((d) => d.status !== 'voided')
       .forEach((d) => {
-        map.set(d.supplierName, (map.get(d.supplierName) ?? 0) + d.totalAmount);
+        const sign = d.docType === 'return' ? -1 : 1;
+        map.set(d.supplierName, (map.get(d.supplierName) ?? 0) + d.totalAmount * sign);
       });
     return Array.from(map.entries())
       .map(([name, amount]) => ({ name, amount: Number(amount.toFixed(2)) }))
@@ -103,10 +113,11 @@ export const AnalyticsPage: React.FC = () => {
     salesDocs
       .filter((d) => d.status !== 'voided')
       .forEach((d) => {
+        const sign = d.docType === 'return' ? -1 : 1;
         d.items.forEach((i) => {
           const cur = map.get(i.productId) ?? { name: i.name, cases: 0, amount: 0 };
-          cur.cases += i.caseQty;
-          cur.amount += i.amount;
+          cur.cases += i.caseQty * sign;
+          cur.amount += i.amount * sign;
           map.set(i.productId, cur);
         });
       });
@@ -122,6 +133,7 @@ export const AnalyticsPage: React.FC = () => {
       { period: string; docCount: number; cases: number; revenue: number; cost: number; profit: number }
     >();
     validDateSales.forEach((d) => {
+      const sign = d.docType === 'return' ? -1 : 1;
       const cur = map.get(d.date) ?? {
         period: d.date,
         docCount: 0,
@@ -131,10 +143,10 @@ export const AnalyticsPage: React.FC = () => {
         profit: 0,
       };
       cur.docCount += 1;
-      cur.cases += d.totalCases;
-      cur.revenue = Number((cur.revenue + d.totalAmount).toFixed(2));
-      cur.cost = Number((cur.cost + d.totalCost).toFixed(2));
-      cur.profit = Number((cur.profit + d.profit).toFixed(2));
+      cur.cases += d.totalCases * sign;
+      cur.revenue = Number((cur.revenue + d.totalAmount * sign).toFixed(2));
+      cur.cost = Number((cur.cost + d.totalCost * sign).toFixed(2));
+      cur.profit = Number((cur.profit + d.profit * sign).toFixed(2));
       map.set(d.date, cur);
     });
     return Array.from(map.values()).map((r) => ({
@@ -151,6 +163,7 @@ export const AnalyticsPage: React.FC = () => {
       { period: string; docCount: number; cases: number; revenue: number; cost: number; profit: number }
     >();
     validDateSales.forEach((d) => {
+      const sign = d.docType === 'return' ? -1 : 1;
       const month = d.date.slice(0, 7);
       const cur = map.get(month) ?? {
         period: month,
@@ -161,10 +174,10 @@ export const AnalyticsPage: React.FC = () => {
         profit: 0,
       };
       cur.docCount += 1;
-      cur.cases += d.totalCases;
-      cur.revenue = Number((cur.revenue + d.totalAmount).toFixed(2));
-      cur.cost = Number((cur.cost + d.totalCost).toFixed(2));
-      cur.profit = Number((cur.profit + d.profit).toFixed(2));
+      cur.cases += d.totalCases * sign;
+      cur.revenue = Number((cur.revenue + d.totalAmount * sign).toFixed(2));
+      cur.cost = Number((cur.cost + d.totalCost * sign).toFixed(2));
+      cur.profit = Number((cur.profit + d.profit * sign).toFixed(2));
       map.set(month, cur);
     });
     return Array.from(map.values()).map((r) => ({
@@ -189,13 +202,14 @@ export const AnalyticsPage: React.FC = () => {
     salesDocs
       .filter((d) => d.status !== 'voided' && d.date.startsWith(selectedYear))
       .forEach((d) => {
+        const sign = d.docType === 'return' ? -1 : 1;
         const mIdx = Number(d.date.slice(5, 7)) - 1;
         if (mIdx >= 0 && mIdx < 12) {
           months[mIdx].docCount += 1;
-          months[mIdx].cases += d.totalCases;
-          months[mIdx].loose += d.totalLooseQty;
-          months[mIdx].revenue = Number((months[mIdx].revenue + d.totalAmount).toFixed(2));
-          months[mIdx].profit = Number((months[mIdx].profit + d.profit).toFixed(2));
+          months[mIdx].cases += d.totalCases * sign;
+          months[mIdx].loose += d.totalLooseQty * sign;
+          months[mIdx].revenue = Number((months[mIdx].revenue + d.totalAmount * sign).toFixed(2));
+          months[mIdx].profit = Number((months[mIdx].profit + d.profit * sign).toFixed(2));
         }
       });
     return months;
@@ -220,6 +234,7 @@ export const AnalyticsPage: React.FC = () => {
     >();
 
     validDateSales.forEach((d) => {
+      const sign = d.docType === 'return' ? -1 : 1;
       d.items.forEach((item) => {
         const prod = productMap.get(item.productId);
         const category = extractCategory(prod?.tags ?? '');
@@ -237,10 +252,10 @@ export const AnalyticsPage: React.FC = () => {
           cost: 0,
           profit: 0,
         };
-        cur.cases += item.caseQty;
-        cur.loose += item.caseQty * item.packSize + item.looseQty;
-        cur.revenue = Number((cur.revenue + item.amount).toFixed(2));
-        cur.cost = Number((cur.cost + lineCost).toFixed(2));
+        cur.cases += item.caseQty * sign;
+        cur.loose += (item.caseQty * item.packSize + item.looseQty) * sign;
+        cur.revenue = Number((cur.revenue + item.amount * sign).toFixed(2));
+        cur.cost = Number((cur.cost + lineCost * sign).toFixed(2));
         cur.profit = Number((cur.revenue - cur.cost).toFixed(2));
         map.set(item.productId, cur);
       });
@@ -319,9 +334,18 @@ export const AnalyticsPage: React.FC = () => {
 
   // 3. Order-level Sales Profit Analysis
   const profitAnalysisSummary = useMemo(() => {
-    const rev = validDateSales.reduce((s, d) => s + d.totalAmount, 0);
-    const cost = validDateSales.reduce((s, d) => s + d.totalCost, 0);
-    const profit = validDateSales.reduce((s, d) => s + d.profit, 0);
+    const rev = validDateSales.reduce(
+      (s, d) => s + d.totalAmount * (d.docType === 'return' ? -1 : 1),
+      0
+    );
+    const cost = validDateSales.reduce(
+      (s, d) => s + d.totalCost * (d.docType === 'return' ? -1 : 1),
+      0
+    );
+    const profit = validDateSales.reduce(
+      (s, d) => s + d.profit * (d.docType === 'return' ? -1 : 1),
+      0
+    );
     const margin = rev > 0 ? (profit / rev) * 100 : 0;
     return { rev, cost, profit, margin };
   }, [validDateSales]);
@@ -335,16 +359,19 @@ export const AnalyticsPage: React.FC = () => {
           d.docNo.toLowerCase().includes(q) ||
           d.customerName.toLowerCase().includes(q)
       )
-      .map((d) => ({
-        id: d.id,
-        docNo: d.docNo,
-        date: d.date,
-        customerName: d.customerName,
-        totalAmount: d.totalAmount,
-        totalCost: d.totalCost,
-        profit: d.profit,
-        margin: d.totalAmount > 0 ? Number(((d.profit / d.totalAmount) * 100).toFixed(1)) : 0,
-      }));
+      .map((d) => {
+        const sign = d.docType === 'return' ? -1 : 1;
+        return {
+          id: d.id,
+          docNo: d.docNo,
+          date: d.date,
+          customerName: d.customerName,
+          totalAmount: Number((d.totalAmount * sign).toFixed(2)),
+          totalCost: Number((d.totalCost * sign).toFixed(2)),
+          profit: Number((d.profit * sign).toFixed(2)),
+          margin: d.totalAmount > 0 ? Number(((d.profit / d.totalAmount) * 100).toFixed(1)) : 0,
+        };
+      });
   }, [validDateSales, keyword]);
 
   const profitOrderSort = useSortable(profitOrderRows, 'profit', 'desc');

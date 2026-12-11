@@ -144,7 +144,7 @@ export const OrderWorkflowPage: React.FC = () => {
     if (prod) {
       setProductQuery(prod.name);
       const sup = suppliers.find((s) => s.name === prod.mainSupplier);
-      if (sup) setSupplierId(sup.id);
+      setSupplierId(sup ? sup.id : '');
     }
     setProductDropdownOpen(false);
   };
@@ -152,6 +152,10 @@ export const OrderWorkflowPage: React.FC = () => {
   const handleStaffSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedProd) return;
+    if (!supplierId) {
+      alert('该商品未绑定主供应商，请先在商品档案中维护或联系管理者指定');
+      return;
+    }
     const cQty = Math.max(0, Number(caseQty) || 0);
     const lQty = Math.max(0, Number(looseQty) || 0);
     if (cQty === 0 && lQty === 0) return;

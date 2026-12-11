@@ -13,9 +13,11 @@ import {
   Tag,
   Trash2,
 } from 'lucide-react';
-import { useApp } from '../store/AppContext';
+import { WAREHOUSES } from '../data/seedData';
+import { getWarehouseStocks, useApp } from '../store/AppContext';
 import type { PaymentMethod, SalesDocument, WholesaleProduct } from '../types';
 import { productToBillLine } from '../components/DualGridBilling';
+import { getTodayStr } from '../utils/dateHelper';
 import {
   getReceiptSettings,
   printRetailReceipt,
@@ -42,6 +44,7 @@ export const RetailPage: React.FC = () => {
   } = useApp();
 
   const [barcodeInput, setBarcodeInput] = useState('');
+  const [retailWarehouse, setRetailWarehouse] = useState<string>(WAREHOUSES[0]);
   const [inspectedProductId, setInspectedProductId] = useState<string | null>(
     (products[3] ?? products[0])?.id ?? null
   );
@@ -105,10 +108,10 @@ export const RetailPage: React.FC = () => {
 
   const handleAddInspectedToCart = () => {
     if (!inspectedProduct) return;
-    if (inspectedProduct.stock <= 0) {
-      playErrorTone(soundEnabled);
-      showToast('该商品当前库存为 0，无法开单', 'warning');
-      return;
+    const whStock = getWarehouseStocks(inspectedProduct)[retailWarehouse] ?? 0;
+    const inCartQty = cart.find((c) => c.product.id === inspectedProduct.id)?.qty ?? 0;
+    if (whStock <= inCartQty) {
+      showToast(`${retailWarehouse}库存余 ${whStock}，已允许负库存出库`, 'warning');
     }
     const parsedPrice = Math.max(0, Number(bargainPriceInput) || 0);
     setCart((prev) => {
@@ -135,6 +138,12 @@ export const RetailPage: React.FC = () => {
           if (line.product.id !== productId) return line;
           const nextQty = patch.qty !== undefined ? patch.qty : line.qty;
           if (nextQty <= 0) return null;
+          if (patch.qty !== undefined && nextQty > line.qty) {
+            const whStock = getWarehouseStocks(line.product)[retailWarehouse] ?? 0;
+            if (nextQty > whStock) {
+              showToast(`${retailWarehouse}库存余 ${whStock}，已允许负库存出库`, 'warning');
+            }
+          }
           return {
             ...line,
             qty: nextQty,
@@ -164,7 +173,7 @@ export const RetailPage: React.FC = () => {
 
   const handleCheckout = (method: PaymentMethod) => {
     if (cart.length === 0) return;
-    const today = new Date().toISOString().slice(0, 10);
+    const today = getTodayStr();
     const seq = String(salesDocs.length + 1).padStart(3, '0');
 
     const lines = cart.map((line) => {
@@ -201,7 +210,7 @@ export const RetailPage: React.FC = () => {
       customerId: 'retail-walkin',
       customerName: '门店零售散客',
       customerDebt: 0,
-      warehouse: '总仓',
+      warehouse: retailWarehouse,
       handler: '零售收银员',
       remark:
         cartSummary.bargainDiscount > 0
@@ -278,19 +287,33 @@ export const RetailPage: React.FC = () => {
           </p>
         </div>
 
-        <button
-          type="button"
-          disabled={!lastReceipt}
-          onClick={() => {
-            if (!lastReceipt) return;
-            const { paperWidth, qrDataUrl } = getReceiptSettings();
-            printRetailReceipt(lastReceipt, paperWidth, qrDataUrl);
-          }}
-          className="ios-press flex h-9 items-center gap-1.5 rounded-[11px] bg-white px-3.5 text-[12.5px] font-semibold text-[#1C1C1E] border border-black/[0.08] shadow-2xs disabled:opacity-40"
-        >
-          <Printer className="h-4 w-4 text-[#007AFF]" />
-          {lastReceipt ? `补打小票 (${lastReceipt.docNo})` : '补打上一单小票'}
-        </button>
+        <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 rounded-[11px] border border-black/[0.08] bg-white px-2.5 py-1 text-[12px]">
+            <span className="text-[#8E8E93]">出库仓</span>
+            <select
+              value={retailWarehouse}
+              onChange={(e) => setRetailWarehouse(e.target.value)}
+              className="bg-transparent font-semibold text-[#1C1C1E] outline-none"
+            >
+              {WAREHOUSES.map((w) => (
+                <option key={w} value={w}>{w}</option>
+              ))}
+            </select>
+          </div>
+          <button
+            type="button"
+            disabled={!lastReceipt}
+            onClick={() => {
+              if (!lastReceipt) return;
+              const { paperWidth, qrDataUrl } = getReceiptSettings();
+              printRetailReceipt(lastReceipt, paperWidth, qrDataUrl);
+            }}
+            className="ios-press flex h-9 items-center gap-1.5 rounded-[11px] bg-white px-3.5 text-[12.5px] font-semibold text-[#1C1C1E] border border-black/[0.08] shadow-2xs disabled:opacity-40"
+          >
+            <Printer className="h-4 w-4 text-[#007AFF]" />
+            {lastReceipt ? `补打小票 (${lastReceipt.docNo})` : '补打上一单小票'}
+          </button>
+        </div>
       </div>
 
       {/* Main Split Workspace */}

@@ -26,6 +26,7 @@ import {
 } from '../utils/xlsxHelper';
 import { IosModal } from '../components/IosModal';
 import { SearchableSelect } from '../components/SearchableSelect';
+import { compressImageFile } from '../utils/imageHelper';
 import { InventoryMovementView } from '../components/InventoryMovementView';
 import {
   CUSTOMER_TIERS,
@@ -108,13 +109,16 @@ export const InventoryPage: React.FC = () => {
   const [transferPickId, setTransferPickId] = useState(products[2]?.id ?? products[0]?.id ?? '');
   const [transferQty, setTransferQty] = useState('10');
   const [transferNote, setTransferNote] = useState('');
-  const [autoBalanceExcess, setAutoBalanceExcess] = useState(true);
+  const [autoBalanceExcess, setAutoBalanceExcess] = useState(false);
   const [desiredRemainAfterTransfer, setDesiredRemainAfterTransfer] = useState('0');
 
   const filteredProducts = useMemo(() => {
     const q = search.trim().toLowerCase();
     return products.filter((p) => {
-      const matchWh = whFilter === '全部' || p.defaultWarehouse === whFilter;
+      const matchWh =
+        whFilter === '全部' ||
+        (getWarehouseStocks(p)[whFilter] ?? 0) > 0 ||
+        p.defaultWarehouse === whFilter;
       const matchQ =
         !q ||
         p.productCode.toLowerCase().includes(q) ||
@@ -156,14 +160,13 @@ export const InventoryPage: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [quickActionSignal]);
 
-  const handleUploadProductImage = (productId: string, file: File) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        updateProductImage(productId, reader.result);
-      }
-    };
-    reader.readAsDataURL(file);
+  const handleUploadProductImage = async (productId: string, file: File) => {
+    try {
+      const compressed = await compressImageFile(file, 640, 0.72);
+      updateProductImage(productId, compressed);
+    } catch {
+      showToast('图片处理失败，请重试', 'error');
+    }
   };
 
   const toggleQuoteSelect = (id: string) => {
@@ -231,26 +234,40 @@ export const InventoryPage: React.FC = () => {
   const handleSaveProduct = (e: React.FormEvent) => {
     e.preventDefault();
     if (!form.name.trim()) return;
+    const cleanCode = form.productCode.trim();
+    if (products.some((p) => p.productCode === cleanCode && p.id !== editing?.id)) {
+      showToast(`商品编号「${cleanCode}」已存在，请更换编号以免导入时覆盖旧商品`, 'warning');
+      return;
+    }
     const stockNum = Math.max(0, Number(form.stock) || 0);
     const packSpecClean = form.packSpec.trim() || '1x1';
     const packSize = parsePackSize(packSpecClean);
     const purchaseUnitCost = Number(form.latestLooseCost) || 0;
     const retailUnitPrice = Number(form.wholesaleLoosePrice) || 0;
+    const nextLatestCaseCost =
+      editing && purchaseUnitCost === editing.latestLooseCost && packSpecClean === editing.packSpec
+        ? editing.latestCaseCost
+        : Number((purchaseUnitCost * packSize).toFixed(2));
+    const nextWholesaleCasePrice =
+      editing && retailUnitPrice === editing.wholesaleLoosePrice && packSpecClean === editing.packSpec
+        ? editing.wholesaleCasePrice
+        : Number((retailUnitPrice * packSize).toFixed(2));
     const payload: Omit<WholesaleProduct, 'id'> = {
+      ...(editing ?? {}),
       productCode: form.productCode.trim(),
       barcode: form.barcode.trim(),
       name: form.name.trim(),
       packSpec: packSpecClean,
       model: form.model.trim(),
-      latestCaseCost: Number((purchaseUnitCost * packSize).toFixed(2)),
+      latestCaseCost: nextLatestCaseCost,
       latestLooseCost: purchaseUnitCost,
-      wholesaleCasePrice: Number((retailUnitPrice * packSize).toFixed(2)),
+      wholesaleCasePrice: nextWholesaleCasePrice,
       wholesaleLoosePrice: retailUnitPrice,
       factoryCasePrice: Number(form.factoryCasePrice) || 0,
       factoryLoosePrice: Number(form.factoryLoosePrice) || 0,
       costPrice: Number(form.costPrice) || purchaseUnitCost || 0,
-      stock: stockNum,
-      availableStock: stockNum,
+      stock: editing ? editing.stock : stockNum,
+      availableStock: editing ? editing.availableStock : stockNum,
       minStock: Math.max(0, Number(form.minStock) || 0),
       defaultWarehouse: form.defaultWarehouse,
       storeCode: form.storeCode.trim(),
@@ -579,7 +596,17 @@ export const InventoryPage: React.FC = () => {
                         </button>
                         <button
                           type="button"
-                          onClick={() => deleteProduct(p.id)}
+                          onClick={() => {
+                            const ws = getWarehouseStocks(p);
+                            const hasNonZeroWh = Object.values(ws).some((v) => v !== 0);
+                            if (p.stock !== 0 || hasNonZeroWh) {
+                              showToast(`「${p.name}」仍有分仓库存记录，请先各仓盘点归零后再删除`, 'warning');
+                              return;
+                            }
+                            if (window.confirm(`确定要删除商品「${p.name}」吗？`)) {
+                              deleteProduct(p.id);
+                            }
+                          }}
                           className="rounded p-1 text-[#FF3B30] hover:bg-[#FF3B30]/10"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
@@ -807,6 +834,12 @@ export const InventoryPage: React.FC = () => {
                 <select
                   value={stocktakeWh}
                   onChange={(e) => {
+                    if (
+                      stocktakeDiffs.length > 0 &&
+                      !window.confirm(`当前有 ${stocktakeDiffs.length} 项未提交的盘点差异，切换仓库将清空已填数据，确定切换？`)
+                    ) {
+                      return;
+                    }
                     setStocktakeWh(e.target.value);
                     setCountedMap({});
                   }}
@@ -878,8 +911,9 @@ export const InventoryPage: React.FC = () => {
                     <tbody className="divide-y divide-black/[0.05]">
                       {filteredManualStocktakeProducts.map((p) => {
                         const whBook = getWarehouseStocks(p)[stocktakeWh] ?? 0;
-                        const val = countedMap[p.id] ?? String(whBook);
-                        const diff = (Number(val) || 0) - whBook;
+                        const rawVal = countedMap[p.id];
+                        const val = rawVal ?? String(whBook);
+                        const diff = rawVal === '' ? 0 : (Number(val) || 0) - whBook;
                         return (
                           <tr key={p.id}>
                             <td className="px-4 py-2">
@@ -999,7 +1033,7 @@ export const InventoryPage: React.FC = () => {
         const pickedWs = pickedProd ? getWarehouseStocks(pickedProd) : { 总仓: 0, 新铺: 0, 红旗仓: 0 };
         const fromBook = pickedWs[fromWh] ?? 0;
         const toBook = pickedWs[toWh] ?? 0;
-        const qtyNum = Math.max(1, Number(transferQty) || 0);
+        const qtyNum = Math.max(1, Math.floor(Number(transferQty) || 0));
         const isExcess = qtyNum > fromBook;
         const shortfall = Math.max(0, qtyNum - fromBook);
         const totalStock = pickedProd ? WAREHOUSES.reduce((s, w) => s + (pickedWs[w] ?? 0), 0) : 0;
@@ -1008,6 +1042,7 @@ export const InventoryPage: React.FC = () => {
           !!pickedProd &&
           ((totalStock < 0 && Math.abs(totalStock) >= packSize) ||
             overdueProductIds.has(pickedProd.id));
+        const canAutoBalance = shortfall < packSize && shortfall <= 5 && !isSuspectedMissingPurchase;
         const remainAfter = Math.max(0, Number(desiredRemainAfterTransfer) || 0);
 
         return (
@@ -1099,8 +1134,8 @@ export const InventoryPage: React.FC = () => {
                   <div className="flex flex-wrap items-center gap-4 text-[12px] text-[#3A3A3C]">
                     <span>
                       {fromWh}：{fromBook} →{' '}
-                      <strong className={isExcess && (!autoBalanceExcess || isSuspectedMissingPurchase) ? 'text-[#FF3B30]' : 'text-[#007AFF]'}>
-                        {isExcess && autoBalanceExcess && !isSuspectedMissingPurchase
+                      <strong className={isExcess && (!autoBalanceExcess || !canAutoBalance) ? 'text-[#FF3B30]' : 'text-[#007AFF]'}>
+                        {isExcess && autoBalanceExcess && canAutoBalance
                           ? remainAfter
                           : fromBook - qtyNum}
                       </strong>
@@ -1113,7 +1148,7 @@ export const InventoryPage: React.FC = () => {
               )}
 
               {/* Over-transfer Smart Guard */}
-              {pickedProd && isExcess && !isSuspectedMissingPurchase && (
+              {pickedProd && isExcess && canAutoBalance && (
                 <div className="rounded-[12px] border border-[#FF9500]/35 bg-[#FF9500]/[0.06] p-3.5 text-[12.5px] space-y-2.5">
                   <div className="font-semibold text-[#C97000]">
                     提示：{fromWh} 账面仅 {fromBook}，本次转出 {qtyNum}（差额 {shortfall}）
@@ -1143,6 +1178,12 @@ export const InventoryPage: React.FC = () => {
                       </div>
                     )}
                   </div>
+                </div>
+              )}
+
+              {pickedProd && isExcess && !isSuspectedMissingPurchase && !canAutoBalance && (
+                <div className="rounded-[12px] border border-[#FF9500]/35 bg-[#FF9500]/[0.06] p-3.5 text-[12.5px] font-medium text-[#C97000]">
+                  ⚠️ 缺口超过零头容忍阈值（差额 {shortfall}，需 &lt; 包装规格 {packSize} 且 ≤ 5），禁止自动微盘盈，请排查是否漏录移库或进货。
                 </div>
               )}
 
@@ -1177,7 +1218,16 @@ export const InventoryPage: React.FC = () => {
                       return;
                     }
                     const shouldAutoBalance =
-                      isExcess && autoBalanceExcess && !isSuspectedMissingPurchase;
+                      isExcess && autoBalanceExcess && canAutoBalance;
+                    const addedQty = qtyNum + remainAfter - fromBook;
+                    if (
+                      shouldAutoBalance &&
+                      !window.confirm(
+                        `注意：本次超额转仓将自动对「${fromWh}」盘盈 +${addedQty}（约 ¥${(addedQty * pickedProd.costPrice).toFixed(2)}），确定继续？`
+                      )
+                    ) {
+                      return;
+                    }
                     submitTransfer({
                       fromWarehouse: fromWh,
                       toWarehouse: toWh,
@@ -1338,12 +1388,15 @@ export const InventoryPage: React.FC = () => {
             </select>
           </div>
           <div>
-            <label className="mb-1 block text-[11.5px] text-[#8E8E93]">库存数</label>
+            <label className="mb-1 block text-[11.5px] text-[#8E8E93]">
+              库存数 {editing ? '（编辑模式锁定，请走盘点/出入库）' : ''}
+            </label>
             <input
               type="number"
+              disabled={Boolean(editing)}
               value={form.stock}
               onChange={(e) => setForm({ ...form, stock: e.target.value })}
-              className="h-9 w-full rounded-[9px] border border-black/10 px-2.5 tabular-nums"
+              className="h-9 w-full rounded-[9px] border border-black/10 px-2.5 tabular-nums disabled:bg-[#F2F2F7] disabled:text-[#8E8E93]"
             />
           </div>
           <div>

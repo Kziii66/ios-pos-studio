@@ -7,9 +7,9 @@ import {
   Plus,
   Wallet,
 } from 'lucide-react';
-import { useApp } from '../store/AppContext';
+import { getPurchaseUnpaid, getSalesUnpaid, useApp } from '../store/AppContext';
 import type { FinanceRecord, NavTab, PaymentMethod, PendingFinancePreset } from '../types';
-import { formatDateSlash } from '../utils/dateHelper';
+import { formatDateSlash, getTodayStr } from '../utils/dateHelper';
 import { IosModal } from '../components/IosModal';
 import { SearchableSelect } from '../components/SearchableSelect';
 
@@ -30,6 +30,7 @@ export const FinancePage: React.FC = () => {
     purchaseDocs,
     salesDocs,
     financeRecords,
+    voidFinanceRecord,
     addFinanceRecord,
     settleDocumentCredit,
     confirmOrderRequest,
@@ -52,6 +53,8 @@ export const FinancePage: React.FC = () => {
   const [expandedPartnerId, setExpandedPartnerId] = useState<string | null>(null);
 
   const [formType, setFormType] = useState<FinanceRecord['type']>('supplier_pay');
+  const [refundSource, setRefundSource] = useState<'payable' | 'prepaid'>('payable');
+  const isCustomerType = formType === 'customer_receive' || formType === 'customer_refund';
   const [partnerId, setPartnerId] = useState(suppliers[0]?.id ?? '');
   const [amount, setAmount] = useState('');
   const [method, setMethod] = useState<PaymentMethod>('transfer');
@@ -59,7 +62,7 @@ export const FinancePage: React.FC = () => {
 
   useEffect(() => {
     if (!pendingFinancePreset) return;
-    setTab('payable');
+    setTab(pendingFinancePreset.type === 'customer_receive' ? 'receivable' : 'payable');
     setFormType(pendingFinancePreset.type);
     setPartnerId(pendingFinancePreset.partnerId);
     setAmount(pendingFinancePreset.amount > 0 ? String(pendingFinancePreset.amount) : '');
@@ -99,9 +102,7 @@ export const FinancePage: React.FC = () => {
       .filter((d) => d.status === 'completed' && d.docType === 'inbound')
       .forEach((d) => {
         const usedPrepay = d.prepaidUsed ?? 0;
-        const remaining = Number(
-          Math.max(0, d.totalAmount - d.paidAmount - usedPrepay).toFixed(2)
-        );
+        const remaining = getPurchaseUnpaid(d);
         if (remaining <= 0.009) return;
         const list = map.get(d.supplierId) ?? [];
         list.push({
@@ -133,9 +134,7 @@ export const FinancePage: React.FC = () => {
     salesDocs
       .filter((d) => d.status === 'completed' && d.docType !== 'return')
       .forEach((d) => {
-        const remaining = Number(
-          Math.max(0, d.totalAmount - d.receivedAmount).toFixed(2)
-        );
+        const remaining = getSalesUnpaid(d);
         if (remaining <= 0.009) return;
         const list = map.get(d.customerId) ?? [];
         list.push({
@@ -152,15 +151,15 @@ export const FinancePage: React.FC = () => {
   }, [salesDocs]);
 
   const totalPayable = useMemo(
-    () => suppliers.reduce((s, x) => s + x.payableBalance, 0),
+    () => suppliers.reduce((s, x) => s + Math.max(0, x.payableBalance), 0),
     [suppliers]
   );
   const totalPrepaid = useMemo(
-    () => suppliers.reduce((s, x) => s + x.prepaidBalance, 0),
+    () => suppliers.reduce((s, x) => s + Math.max(0, x.prepaidBalance), 0),
     [suppliers]
   );
   const totalReceivable = useMemo(
-    () => customers.reduce((s, x) => s + x.receivableBalance, 0),
+    () => customers.reduce((s, x) => s + Math.max(0, x.receivableBalance), 0),
     [customers]
   );
 
@@ -172,7 +171,11 @@ export const FinancePage: React.FC = () => {
     presetDoc?: { kind: 'purchase' | 'sales'; id: string; docNo: string }
   ) => {
     setFormType(type);
-    if (type === 'customer_receive') {
+    if (type === 'supplier_refund') {
+      const sup = suppliers.find((s) => s.id === presetPartnerId);
+      setRefundSource((sup?.payableBalance ?? 0) < -0.009 ? 'payable' : 'prepaid');
+    }
+    if (type === 'customer_receive' || type === 'customer_refund') {
       setPartnerId(presetPartnerId || customers[0]?.id || '');
     } else {
       setPartnerId(presetPartnerId || suppliers[0]?.id || '');
@@ -207,6 +210,22 @@ export const FinancePage: React.FC = () => {
     if (!amt || amt <= 0) return;
 
     if (linkedDoc) {
+      const unpaidMax =
+        linkedDoc.kind === 'purchase'
+          ? (() => {
+              const doc = purchaseDocs.find((d) => d.id === linkedDoc.id);
+              return doc
+                ? doc ? getPurchaseUnpaid(doc) : amt
+                : amt;
+            })()
+          : (() => {
+              const doc = salesDocs.find((d) => d.id === linkedDoc.id);
+              return doc ? getSalesUnpaid(doc) : amt;
+            })();
+      if (amt > unpaidMax + 0.009) {
+        showToast(`本次核销金额不能超过剩余赊账 ¥${unpaidMax.toFixed(2)}`, 'warning');
+        return;
+      }
       settleDocumentCredit({
         docKind: linkedDoc.kind,
         docId: linkedDoc.id,
@@ -215,8 +234,30 @@ export const FinancePage: React.FC = () => {
         remark: remark.trim() || `核销赊账单 ${linkedDoc.docNo}`,
       });
     } else {
+      if (formType === 'supplier_pay') {
+        const curDebt = suppliers.find((s) => s.id === partnerId)?.payableBalance ?? 0;
+        if (
+          amt > curDebt + 0.009 &&
+          !window.confirm(
+            `本次付款金额 ¥${amt.toFixed(2)} 大于当前应付欠款 ¥${curDebt.toFixed(2)}，超额部分将记为供应商欠我方/多付，确定继续？`
+          )
+        ) {
+          return;
+        }
+      } else if (formType === 'customer_receive') {
+        const curDebt = customers.find((c) => c.id === partnerId)?.receivableBalance ?? 0;
+        if (
+          amt > curDebt + 0.009 &&
+          !window.confirm(
+            `本次收款金额 ¥${amt.toFixed(2)} 大于当前应收欠款 ¥${curDebt.toFixed(2)}，超额部分将记为客户预收/多收，确定继续？`
+          )
+        ) {
+          return;
+        }
+      }
+
       const partnerName =
-        formType === 'customer_receive'
+        isCustomerType
           ? customers.find((c) => c.id === partnerId)?.name ?? ''
           : suppliers.find((s) => s.id === partnerId)?.name ?? '';
 
@@ -224,11 +265,12 @@ export const FinancePage: React.FC = () => {
         type: formType,
         partnerId,
         partnerName,
-        date: new Date().toISOString().slice(0, 10),
+        date: getTodayStr(),
         amount: amt,
         method,
         handler: '出纳小陈',
         remark: remark.trim() || '常规往来结算',
+        refundSource: formType === 'supplier_refund' ? refundSource : undefined,
       });
     }
 
@@ -363,8 +405,18 @@ export const FinancePage: React.FC = () => {
                       <td className="px-4 py-3 text-right tabular-nums text-[#007AFF]">
                         ¥{s.prepaidBalance.toFixed(2)}
                       </td>
-                      <td className="px-4 py-3 text-right tabular-nums font-bold text-[#FF3B30]">
-                        ¥{s.payableBalance.toFixed(2)}
+                      <td
+                        className={`px-4 py-3 text-right tabular-nums font-bold ${
+                          s.payableBalance < 0
+                            ? 'text-[#007AFF]'
+                            : s.payableBalance > 0
+                              ? 'text-[#FF3B30]'
+                              : 'text-[#8E8E93]'
+                        }`}
+                      >
+                        {s.payableBalance < 0
+                          ? `供应商欠我方 ¥${Math.abs(s.payableBalance).toFixed(2)}`
+                          : `¥${s.payableBalance.toFixed(2)}`}
                       </td>
                       <td className="px-5 py-3 text-right space-x-2">
                         {unpaidBills.length > 0 && (
@@ -397,6 +449,15 @@ export const FinancePage: React.FC = () => {
                         >
                           预付
                         </button>
+                        {(s.payableBalance < -0.009 || s.prepaidBalance > 0.009) && (
+                          <button
+                            type="button"
+                            onClick={() => openModal('supplier_refund', s.id)}
+                            className="rounded-[8px] bg-[#5856D6]/12 px-3 py-1 text-[12px] font-semibold text-[#5856D6] hover:bg-[#5856D6]/20"
+                          >
+                            退回余款
+                          </button>
+                        )}
                       </td>
                     </tr>
                     {isExpanded && unpaidBills.length > 0 && (
@@ -439,15 +500,26 @@ export const FinancePage: React.FC = () => {
                                     <td className="px-3 py-2 text-right space-x-1.5">
                                       <button
                                         type="button"
-                                        onClick={() =>
+                                        onClick={() => {
+                                          const warnExcess =
+                                            s.payableBalance < b.remaining - 0.009
+                                              ? `\n\n⚠️ 注意：当前应付该供应商总欠款仅 ¥${s.payableBalance.toFixed(2)}（存在退货或多付余款），按本单全额付款 ¥${b.remaining.toFixed(2)} 将导致多付，请确认！`
+                                              : '';
+                                          if (
+                                            !window.confirm(
+                                              `确认全额结清进货单 ${b.docNo}（付款 ¥${b.remaining.toFixed(2)}）？${warnExcess}`
+                                            )
+                                          ) {
+                                            return;
+                                          }
                                           settleDocumentCredit({
                                             docKind: 'purchase',
                                             docId: b.id,
                                             amount: b.remaining,
                                             method: 'transfer',
                                             remark: `全额结清进货单 ${b.docNo}`,
-                                          })
-                                        }
+                                          });
+                                        }}
                                         className="rounded-[7px] bg-[#34C759] px-2.5 py-1 text-[11px] font-semibold text-white"
                                       >
                                         全额结清
@@ -519,10 +591,16 @@ export const FinancePage: React.FC = () => {
                       </td>
                       <td
                         className={`px-4 py-3 text-right tabular-nums font-bold ${
-                          c.receivableBalance > 0 ? 'text-[#34C759]' : 'text-[#8E8E93]'
+                          c.receivableBalance < 0
+                            ? 'text-[#007AFF]'
+                            : c.receivableBalance > 0
+                              ? 'text-[#34C759]'
+                              : 'text-[#8E8E93]'
                         }`}
                       >
-                        ¥{c.receivableBalance.toFixed(2)}
+                        {c.receivableBalance < 0
+                          ? `多收/抵扣 ¥${Math.abs(c.receivableBalance).toFixed(2)}`
+                          : `¥${c.receivableBalance.toFixed(2)}`}
                       </td>
                       <td className="px-5 py-3 text-right space-x-2">
                         {unpaidBills.length > 0 && (
@@ -548,6 +626,15 @@ export const FinancePage: React.FC = () => {
                         >
                           收款核销
                         </button>
+                        {c.receivableBalance < -0.009 && (
+                          <button
+                            type="button"
+                            onClick={() => openModal('customer_refund', c.id)}
+                            className="rounded-[8px] bg-[#FF3B30]/10 px-3 py-1 text-[12px] font-semibold text-[#FF3B30] hover:bg-[#FF3B30]/18"
+                          >
+                            退还多收
+                          </button>
+                        )}
                       </td>
                     </tr>
                     {isExpanded && unpaidBills.length > 0 && (
@@ -586,15 +673,26 @@ export const FinancePage: React.FC = () => {
                                     <td className="px-3 py-2 text-right space-x-1.5">
                                       <button
                                         type="button"
-                                        onClick={() =>
+                                        onClick={() => {
+                                          const warnExcess =
+                                            c.receivableBalance < b.remaining - 0.009
+                                              ? `\n\n⚠️ 注意：该客户当前总应收欠款仅 ¥${c.receivableBalance.toFixed(2)}（存在退货或多收余款），按本单全额收款 ¥${b.remaining.toFixed(2)} 将导致多收，请确认！`
+                                              : '';
+                                          if (
+                                            !window.confirm(
+                                              `确认全额结清销售单 ${b.docNo}（收款 ¥${b.remaining.toFixed(2)}）？${warnExcess}`
+                                            )
+                                          ) {
+                                            return;
+                                          }
                                           settleDocumentCredit({
                                             docKind: 'sales',
                                             docId: b.id,
                                             amount: b.remaining,
                                             method: 'transfer',
                                             remark: `全额收回销售单 ${b.docNo}`,
-                                          })
-                                        }
+                                          });
+                                        }}
                                         className="rounded-[7px] bg-[#34C759] px-2.5 py-1 text-[11px] font-semibold text-white"
                                       >
                                         全额结清
@@ -644,11 +742,15 @@ export const FinancePage: React.FC = () => {
                 <th className="px-4 py-3">结算方式</th>
                 <th className="px-4 py-3 text-right">金额</th>
                 <th className="px-5 py-3">备注</th>
+                <th className="px-4 py-3 text-right">状态 / 操作</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-black/[0.05]">
               {financeRecords.map((rec) => (
-                <tr key={rec.id} className="hover:bg-[#F9F9FB]">
+                <tr
+                  key={rec.id}
+                  className={`hover:bg-[#F9F9FB] ${rec.status === 'voided' ? 'opacity-50 line-through' : ''}`}
+                >
                   <td className="px-5 py-3 tabular-nums font-semibold text-[#007AFF]">
                     {rec.docNo}
                   </td>
@@ -659,6 +761,10 @@ export const FinancePage: React.FC = () => {
                           ? 'bg-[#34C759]/12 text-[#248A3D]'
                           : rec.type === 'supplier_prepay'
                           ? 'bg-[#007AFF]/12 text-[#007AFF]'
+                          : rec.type === 'supplier_refund'
+                          ? 'bg-[#5856D6]/12 text-[#5856D6]'
+                          : rec.type === 'customer_refund'
+                          ? 'bg-[#FF3B30]/12 text-[#FF3B30]'
                           : 'bg-[#FF9500]/15 text-[#C97000]'
                       }`}
                     >
@@ -666,6 +772,10 @@ export const FinancePage: React.FC = () => {
                         ? '客户收款单'
                         : rec.type === 'supplier_prepay'
                         ? '采购预付单'
+                        : rec.type === 'supplier_refund'
+                        ? '供应商退款单'
+                        : rec.type === 'customer_refund'
+                        ? '客户退款单'
                         : '采购付款单'}
                     </span>
                   </td>
@@ -683,6 +793,29 @@ export const FinancePage: React.FC = () => {
                     )}
                     {rec.remark}
                   </td>
+                  <td className="px-4 py-3 text-right no-underline">
+                    {rec.status === 'voided' ? (
+                      <span className="rounded-full bg-[#8E8E93]/15 px-2 py-0.5 text-[11px] font-semibold text-[#8E8E93]">
+                        已作废
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (
+                            window.confirm(
+                              `确认作废冲销流水 ${rec.docNo}（${rec.partnerName} ¥${rec.amount.toFixed(2)}）？将回滚往来余额与关联单据。`
+                            )
+                          ) {
+                            voidFinanceRecord(rec.id);
+                          }
+                        }}
+                        className="rounded-[7px] bg-[#FF3B30]/10 px-2.5 py-1 text-[11px] font-semibold text-[#FF3B30]"
+                      >
+                        作废冲销
+                      </button>
+                    )}
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -699,9 +832,13 @@ export const FinancePage: React.FC = () => {
             ? `核销赊账单据 ${linkedDoc.docNo}`
             : formType === 'customer_receive'
               ? '登记客户收款核销'
-              : formType === 'supplier_prepay'
-                ? '登记采购预付单'
-                : '登记供应商采购付款'
+              : formType === 'customer_refund'
+                ? '退还客户多收款'
+                : formType === 'supplier_refund'
+                  ? '供应商退回余款'
+                  : formType === 'supplier_prepay'
+                    ? '登记采购预付单'
+                    : '登记供应商采购付款'
         }
         subtitle={
           pendingOrderConfirm
@@ -713,14 +850,14 @@ export const FinancePage: React.FC = () => {
         <form onSubmit={handleSubmit} className="space-y-3.5 text-[13px]">
           <div>
             <label className="mb-1 block text-[12px] text-[#8E8E93]">
-              {formType === 'customer_receive' ? '批发客户' : '供应商'}
+              {isCustomerType ? '批发客户' : '供应商'}
             </label>
             <SearchableSelect
-              disabled={Boolean(linkedDoc)}
+              disabled={Boolean(linkedDoc || pendingOrderConfirm)}
               value={partnerId}
               onChange={setPartnerId}
               options={
-                formType === 'customer_receive'
+                isCustomerType
                   ? customers.map((c) => ({
                       id: c.id,
                       label: c.name,
@@ -732,9 +869,28 @@ export const FinancePage: React.FC = () => {
                       badge: `应付 ¥${s.payableBalance.toFixed(2)}`,
                     }))
               }
-              placeholder={formType === 'customer_receive' ? '搜索客户...' : '搜索供应商...'}
+              placeholder={isCustomerType ? '搜索客户...' : '搜索供应商...'}
             />
           </div>
+
+          {formType === 'supplier_refund' && (
+            <div>
+              <label className="mb-1 block text-[12px] text-[#8E8E93]">退款来源</label>
+              <select
+                value={refundSource}
+                onChange={(e) => setRefundSource(e.target.value as 'payable' | 'prepaid')}
+                className="h-10 w-full rounded-[10px] border border-black/10 bg-white px-3"
+              >
+                <option value="payable">
+                  退应付红字余款（可退 ¥
+                  {Math.abs(Math.min(0, suppliers.find((s) => s.id === partnerId)?.payableBalance ?? 0)).toFixed(2)}）
+                </option>
+                <option value="prepaid">
+                  退预付款余额（可退 ¥{(suppliers.find((s) => s.id === partnerId)?.prepaidBalance ?? 0).toFixed(2)}）
+                </option>
+              </select>
+            </div>
+          )}
 
           <div className="grid grid-cols-2 gap-3">
             <div>

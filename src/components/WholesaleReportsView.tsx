@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { useApp } from '../store/AppContext';
+import { getSalesUnpaid, useApp } from '../store/AppContext';
 import type { SalesDocument } from '../types';
 import {
   exportRowsToXlsx,
@@ -53,20 +53,23 @@ export const WholesaleReportsView: React.FC<WholesaleReportsViewProps> = ({
           d.customerName.toLowerCase().includes(q) ||
           d.handler.toLowerCase().includes(q)
       )
-      .map((d) => ({
-        id: d.id,
-        rawDoc: d,
-        docNo: d.docNo,
-        date: d.date,
-        customerName: d.customerName,
-        handler: d.handler,
-        totalCases: d.totalCases,
-        totalAmount: d.totalAmount,
-        totalCost: d.totalCost,
-        profit: d.profit,
-        margin: d.totalAmount > 0 ? Number(((d.profit / d.totalAmount) * 100).toFixed(1)) : 0,
-        status: d.status === 'completed' ? '已出库' : d.status === 'audited' ? '已审核' : '草稿',
-      }));
+      .map((d) => {
+        const sign = d.docType === 'return' ? -1 : 1;
+        return {
+          id: d.id,
+          rawDoc: d,
+          docNo: d.docNo,
+          date: d.date,
+          customerName: d.customerName,
+          handler: d.handler,
+          totalCases: d.totalCases * sign,
+          totalAmount: Number((d.totalAmount * sign).toFixed(2)),
+          totalCost: Number((d.totalCost * sign).toFixed(2)),
+          profit: Number((d.profit * sign).toFixed(2)),
+          margin: d.totalAmount > 0 ? Number(((d.profit / d.totalAmount) * 100).toFixed(1)) : 0,
+          status: d.status === 'completed' ? '已出库' : d.status === 'audited' ? '已审核' : '草稿',
+        };
+      });
   }, [validDocs, keyword]);
 
   const docProfitSort = useSortable(docProfitRows, 'date', 'desc');
@@ -94,6 +97,7 @@ export const WholesaleReportsView: React.FC<WholesaleReportsViewProps> = ({
     }> = [];
 
     validDocs.forEach((d) => {
+      const sign = d.docType === 'return' ? -1 : 1;
       d.items.forEach((item) => {
         const lineCost = Number(
           ((item.caseQty * item.packSize + item.looseQty) * item.costPrice).toFixed(2)
@@ -118,13 +122,13 @@ export const WholesaleReportsView: React.FC<WholesaleReportsViewProps> = ({
           productCode: item.productCode,
           name: item.name,
           packSpec: item.packSpec,
-          caseQty: item.caseQty,
-          looseQty: item.looseQty,
+          caseQty: item.caseQty * sign,
+          looseQty: item.looseQty * sign,
           casePrice: item.casePrice,
           loosePrice: item.loosePrice,
-          amount: item.amount,
-          cost: lineCost,
-          profit: lineProfit,
+          amount: Number((item.amount * sign).toFixed(2)),
+          cost: Number((lineCost * sign).toFixed(2)),
+          profit: Number((lineProfit * sign).toFixed(2)),
         });
       });
     });
@@ -166,14 +170,15 @@ export const WholesaleReportsView: React.FC<WholesaleReportsViewProps> = ({
         unpaidAmount: 0,
         totalProfit: 0,
       };
+      const sign = d.docType === 'return' ? -1 : 1;
       cur.docCount += 1;
-      cur.totalCases += d.totalCases;
-      cur.totalAmount = Number((cur.totalAmount + d.totalAmount).toFixed(2));
-      cur.receivedAmount = Number((cur.receivedAmount + d.receivedAmount).toFixed(2));
-      cur.unpaidAmount = Number(
-        Math.max(0, cur.totalAmount - cur.receivedAmount).toFixed(2)
-      );
-      cur.totalProfit = Number((cur.totalProfit + d.profit).toFixed(2));
+      cur.totalCases += d.totalCases * sign;
+      cur.totalAmount = Number((cur.totalAmount + d.totalAmount * sign).toFixed(2));
+      cur.receivedAmount = Number((cur.receivedAmount + d.receivedAmount * sign).toFixed(2));
+      if (d.docType !== 'return' && d.status === 'completed') {
+        cur.unpaidAmount = Number((cur.unpaidAmount + getSalesUnpaid(d)).toFixed(2));
+      }
+      cur.totalProfit = Number((cur.totalProfit + d.profit * sign).toFixed(2));
       map.set(d.customerId, cur);
     });
 
@@ -212,11 +217,12 @@ export const WholesaleReportsView: React.FC<WholesaleReportsViewProps> = ({
         totalAmount: 0,
         totalProfit: 0,
       };
+      const sign = d.docType === 'return' ? -1 : 1;
       cur.customerIds.add(d.customerId);
       cur.docCount += 1;
-      cur.totalCases += d.totalCases;
-      cur.totalAmount = Number((cur.totalAmount + d.totalAmount).toFixed(2));
-      cur.totalProfit = Number((cur.totalProfit + d.profit).toFixed(2));
+      cur.totalCases += d.totalCases * sign;
+      cur.totalAmount = Number((cur.totalAmount + d.totalAmount * sign).toFixed(2));
+      cur.totalProfit = Number((cur.totalProfit + d.profit * sign).toFixed(2));
       map.set(level, cur);
     });
 
@@ -266,10 +272,11 @@ export const WholesaleReportsView: React.FC<WholesaleReportsViewProps> = ({
         totalAmount: 0,
         totalProfit: 0,
       };
+      const sign = d.docType === 'return' ? -1 : 1;
       cur.customerNames.add(d.customerName);
       cur.docCount += 1;
-      cur.totalAmount = Number((cur.totalAmount + d.totalAmount).toFixed(2));
-      cur.totalProfit = Number((cur.totalProfit + d.profit).toFixed(2));
+      cur.totalAmount = Number((cur.totalAmount + d.totalAmount * sign).toFixed(2));
+      cur.totalProfit = Number((cur.totalProfit + d.profit * sign).toFixed(2));
       map.set(h, cur);
     });
 
