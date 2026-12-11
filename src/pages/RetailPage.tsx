@@ -178,16 +178,13 @@ export const RetailPage: React.FC = () => {
 
     const lines = cart.map((line) => {
       const base = productToBillLine(line.product, 'wholesale');
-      const discountPct =
-        line.product.wholesaleLoosePrice > 0
-          ? Number(((line.actualPrice / line.product.wholesaleLoosePrice) * 100).toFixed(1))
-          : 100;
       return {
         ...base,
         caseQty: 0,
         looseQty: line.qty,
         loosePrice: line.actualPrice,
-        discount: discountPct,
+        discount: 100,
+        discountedUnitPrice: line.actualPrice,
         amount: Number((line.actualPrice * line.qty).toFixed(1)),
         discountAmount: Number(
           Math.max(0, (line.product.wholesaleLoosePrice - line.actualPrice) * line.qty).toFixed(
@@ -226,6 +223,7 @@ export const RetailPage: React.FC = () => {
       totalCost,
       profit: Number((cartSummary.actualTotal - totalCost).toFixed(1)),
       receivedAmount: cartSummary.actualTotal,
+      settlementMode: 'paid',
       paymentMethod: method,
     };
 

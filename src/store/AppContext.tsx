@@ -109,7 +109,8 @@ type Allocation = { docId: string; amount: number };
 function allocatePurchaseFifo(
   docs: PurchaseDocument[],
   supplierId: string,
-  amount: number
+  amount: number,
+  targetField: 'cash' | 'creditOffset' = 'cash'
 ): { docs: PurchaseDocument[]; allocations: Allocation[] } {
   if (amount <= 0.009) return { docs, allocations: [] };
   const candidates = docs
@@ -136,11 +137,17 @@ function allocatePurchaseFifo(
   const nextDocs = docs.map((d) => {
     const apply = allocMap.get(d.id);
     if (!apply) return d;
-    const newPaid = Number((d.paidAmount + apply).toFixed(2));
-    const settled = newPaid + (d.prepaidUsed ?? 0) + (d.creditOffsetAmount ?? 0);
+    const newPaid =
+      targetField === 'cash' ? Number((d.paidAmount + apply).toFixed(2)) : d.paidAmount;
+    const newOffset =
+      targetField === 'creditOffset'
+        ? Number(((d.creditOffsetAmount ?? 0) + apply).toFixed(2))
+        : (d.creditOffsetAmount ?? 0);
+    const settled = newPaid + (d.prepaidUsed ?? 0) + newOffset;
     return {
       ...d,
       paidAmount: newPaid,
+      creditOffsetAmount: newOffset > 0 ? newOffset : d.creditOffsetAmount,
       settlementMode: (settled >= d.totalAmount - 0.009 ? 'paid' : 'partial') as 'paid' | 'partial',
     };
   });
@@ -153,7 +160,8 @@ function allocatePurchaseFifo(
 function allocateSalesFifo(
   docs: SalesDocument[],
   customerId: string,
-  amount: number
+  amount: number,
+  targetField: 'cash' | 'creditOffset' = 'cash'
 ): { docs: SalesDocument[]; allocations: Allocation[] } {
   if (amount <= 0.009) return { docs, allocations: [] };
   const candidates = docs
@@ -180,11 +188,17 @@ function allocateSalesFifo(
   const nextDocs = docs.map((d) => {
     const apply = allocMap.get(d.id);
     if (!apply) return d;
-    const newReceived = Number((d.receivedAmount + apply).toFixed(2));
-    const settled = newReceived + (d.creditOffsetAmount ?? 0);
+    const newReceived =
+      targetField === 'cash' ? Number((d.receivedAmount + apply).toFixed(2)) : d.receivedAmount;
+    const newOffset =
+      targetField === 'creditOffset'
+        ? Number(((d.creditOffsetAmount ?? 0) + apply).toFixed(2))
+        : (d.creditOffsetAmount ?? 0);
+    const settled = newReceived + newOffset;
     return {
       ...d,
       receivedAmount: newReceived,
+      creditOffsetAmount: newOffset > 0 ? newOffset : d.creditOffsetAmount,
       settlementMode: (settled >= d.totalAmount - 0.009 ? 'paid' : 'partial') as 'paid' | 'partial',
     };
   });
@@ -675,10 +689,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             ...item,
             id: hit.id,
             defaultWarehouse: wh,
+            packSpec: item.packSpec && item.packSpec !== '1x1' ? item.packSpec : hit.packSpec,
             warehouseStocks: hit.warehouseStocks,
             stock: hit.stock,
             availableStock: hit.availableStock,
             costPrice: hit.costPrice,
+            wholesaleCasePrice: hit.wholesaleCasePrice,
+            wholesaleLoosePrice: hit.wholesaleLoosePrice,
+            minStock: hit.minStock,
             imageUrl: item.imageUrl || hit.imageUrl,
           });
         } else {
@@ -905,9 +923,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               0,
               req.caseQty * (req.packSize || 1) + req.looseQty - (req.receivedUnits ?? 0)
             );
-            const avail = linkedIds.size > 0 ? need : remainUnits.get(req.productId) ?? 0;
+            const avail = remainUnits.get(req.productId) ?? 0;
             const take = Math.min(need, avail);
-            if (linkedIds.size === 0) remainUnits.set(req.productId, avail - take);
+            remainUnits.set(req.productId, avail - take);
             const received = (req.receivedUnits ?? 0) + take;
             const done = received >= req.caseQty * (req.packSize || 1) + req.looseQty;
             updatedReqMap.set(req.id, {
@@ -1004,7 +1022,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
       if (nextStatus === 'completed' && target.docType === 'return') {
         const returnCredit = Number(Math.max(0, target.totalAmount - target.paidAmount).toFixed(2));
-        nextPurchaseDocs = allocatePurchaseFifo(nextPurchaseDocs, target.supplierId, returnCredit).docs;
+        nextPurchaseDocs = allocatePurchaseFifo(nextPurchaseDocs, target.supplierId, returnCredit, 'creditOffset').docs;
       }
 
       return {
@@ -1238,7 +1256,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const returnCredit = Number(
         Math.max(0, target.totalAmount - target.receivedAmount).toFixed(2)
       );
-      nextSalesDocs = allocateSalesFifo(nextSalesDocs, target.customerId, returnCredit).docs;
+      nextSalesDocs = allocateSalesFifo(nextSalesDocs, target.customerId, returnCredit, 'creditOffset').docs;
     }
 
     return {
@@ -1438,11 +1456,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         } else {
           adjSup((s) => ({ ...s, payableBalance: Number((s.payableBalance - rec.amount).toFixed(2)) }));
         }
+        if (rec.linkedDocId) rollbackPurchase();
       } else if (rec.type === 'customer_receive') {
         adjCus((c) => ({ ...c, receivableBalance: Number((c.receivableBalance + rec.amount).toFixed(2)) }));
         rollbackSales();
       } else if (rec.type === 'customer_refund') {
         adjCus((c) => ({ ...c, receivableBalance: Number((c.receivableBalance - rec.amount).toFixed(2)) }));
+        if (rec.linkedDocId) rollbackSales();
       }
 
       return {
@@ -1666,14 +1686,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const desiredAfter = autoBalanceItems?.[p.id];
         const shortfall = hit.qty - fromBefore;
         const packSize = parsePackSize(p.packSpec);
+        const safeDesiredAfter = Math.max(0, desiredAfter ?? 0);
+        const totalAutoAdd = hit.qty + safeDesiredAfter - fromBefore;
         if (
           desiredAfter !== undefined &&
           desiredAfter !== null &&
           shortfall > 0 &&
-          shortfall < packSize &&
-          shortfall <= 5
+          totalAutoAdd > 0 &&
+          totalAutoAdd < packSize &&
+          totalAutoAdd <= 5
         ) {
-          const targetBefore = hit.qty + desiredAfter;
+          const targetBefore = hit.qty + safeDesiredAfter;
           autoBalancedQty = targetBefore - fromBefore;
           effectiveFromBefore = targetBefore;
           autoStItems.push({
@@ -3103,10 +3126,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const existingStagedDocNos = new Set(prev.stagingItems.map((s) => s.salesDocNo));
       const newStaging: StagingItem[] = [];
       const newChecks: WmsCheckRecord[] = [];
+      const validDocNos = new Set<string>();
       salesDocNos.forEach((docNo) => {
         if (existingStagedDocNos.has(docNo)) return;
         const doc = prev.salesDocs.find((d) => d.docNo === docNo);
         if (!doc || doc.docType !== 'outbound' || doc.status === 'draft' || doc.status === 'voided') return;
+        validDocNos.add(doc.docNo);
         const cust = prev.customers.find((c) => c.id === doc.customerId);
         const packNo = nextPgNo(
           [...newChecks, ...prev.wmsChecks],
@@ -3153,7 +3178,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return {
         ...prev,
         pickTasks: prev.pickTasks.map((t) =>
-          salesDocNos.includes(t.salesDocNo) && t.status !== 'voided'
+          validDocNos.has(t.salesDocNo) && t.status !== 'voided'
             ? {
                 ...t,
                 status: 'checked',
@@ -3166,7 +3191,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             : t
         ),
         salesDocs: prev.salesDocs.map((d) =>
-          salesDocNos.includes(d.docNo) ? { ...d, wmsStatus: 'staged' } : d
+          validDocNos.has(d.docNo) ? { ...d, wmsStatus: 'staged' } : d
         ),
         wmsChecks: [...newChecks, ...prev.wmsChecks],
         stagingItems: [...newStaging, ...prev.stagingItems],

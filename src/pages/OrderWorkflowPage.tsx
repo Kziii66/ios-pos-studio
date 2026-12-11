@@ -685,7 +685,14 @@ export const OrderWorkflowPage: React.FC = () => {
                       </td>
                       <td className="px-4 py-2.5 text-[#636366]">{req.supplierName}</td>
                       <td className="px-4 py-2.5 tabular-nums">
-                        {req.caseQty}件{req.looseQty ? `${req.looseQty}散` : ''}
+                        <div>
+                          {req.caseQty}件{req.looseQty ? `${req.looseQty}散` : ''}
+                        </div>
+                        {(req.receivedUnits ?? 0) > 0 && req.status === 'confirmed' && (
+                          <div className="text-[11px] text-[#007AFF]">
+                            已到 {req.receivedUnits} 散
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-2.5 tabular-nums text-[#636366]">
                         {req.deadlineDate ? formatDateSlash(req.deadlineDate) : '—'}

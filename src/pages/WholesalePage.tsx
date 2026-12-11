@@ -75,9 +75,11 @@ export const WholesalePage: React.FC = () => {
   const [items, setItems] = useState<BillLineItem[]>(initialDoc?.items ?? []);
   const [settlementMode, setSettlementMode] = useState<'credit' | 'paid' | 'partial'>(
     initialDoc?.settlementMode ??
-      (initialDoc && initialDoc.receivedAmount >= initialDoc.totalAmount
+      (initialDoc &&
+      initialDoc.receivedAmount + (initialDoc.creditOffsetAmount ?? 0) >=
+        initialDoc.totalAmount - 0.009
         ? 'paid'
-        : initialDoc && initialDoc.receivedAmount > 0
+        : initialDoc && initialDoc.receivedAmount + (initialDoc.creditOffsetAmount ?? 0) > 0.009
           ? 'partial'
           : 'credit')
   );
@@ -90,11 +92,12 @@ export const WholesalePage: React.FC = () => {
   const activeCustomer = customers.find((c) => c.id === customerId);
 
   const loadDocument = (doc: SalesDocument) => {
+    const settled = doc.receivedAmount + (doc.creditOffsetAmount ?? 0);
     const mode =
       doc.settlementMode ??
-      (doc.receivedAmount >= doc.totalAmount
+      (settled >= doc.totalAmount - 0.009
         ? 'paid'
-        : doc.receivedAmount > 0
+        : settled > 0.009
           ? 'partial'
           : 'credit');
     const restoredPayOption =

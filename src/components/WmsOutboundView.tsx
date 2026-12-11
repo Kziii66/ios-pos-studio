@@ -167,6 +167,10 @@ export const WmsOutboundView: React.FC = () => {
 
   const handleSaveReview = () => {
     if (!activeTask) return;
+    if (checkedEntries.length === 0) {
+      showToast('请先扫码或录入至少一件复核商品', 'warning');
+      return;
+    }
     const lineTotals = activeTask.lines.map((l) => ({
       lineId: l.id,
       actualQty: checkedEntries
@@ -364,9 +368,18 @@ export const WmsOutboundView: React.FC = () => {
                     <select
                       value={activeTask.id}
                       onChange={(e) => {
-                        setSelectedTaskId(e.target.value);
+                        const nextId = e.target.value;
+                        if (nextId === activeTask.id) return;
+                        if (
+                          checkedEntries.length > 0 &&
+                          !window.confirm('当前复核尚未保存，切换单据将清空已扫记录，确定切换？')
+                        ) {
+                          return;
+                        }
+                        setSelectedTaskId(nextId);
                         setCheckedEntries([]);
                         setCurrentBoxNo(1);
+                        setFilterBoxNo('all');
                       }}
                       className="h-8 rounded-[8px] border border-black/10 bg-white px-2 font-medium"
                     >
@@ -735,26 +748,39 @@ export const WmsOutboundView: React.FC = () => {
                     <td className="px-3 py-2.5 tabular-nums text-[#8E8E93]">{st.stagedAt}</td>
                     <td className="px-4 py-2.5 text-right space-x-1.5">
                       {st.status === 'staged' ? (
-                        <>
+                        <button
+                          type="button"
+                          onClick={() => confirmStagingShip(st.id, driverName)}
+                          className="inline-flex items-center gap-1 rounded-[7px] bg-[#34C759] px-2.5 py-1 text-[11.5px] font-semibold text-white"
+                        >
+                          <Truck className="h-3 w-3" /> 装车
+                        </button>
+                      ) : st.status === 'shipped' ? (
+                        <div className="inline-flex items-center gap-2">
+                          <span className="inline-flex items-center gap-1 text-[#8E8E93]">
+                            <ArchiveRestore className="h-3.5 w-3.5" />
+                            已发车({st.driver})
+                          </span>
                           <button
                             type="button"
-                            onClick={() => confirmStagingShip(st.id, driverName)}
-                            className="inline-flex items-center gap-1 rounded-[7px] bg-[#34C759] px-2.5 py-1 text-[11.5px] font-semibold text-white"
-                          >
-                            <Truck className="h-3 w-3" /> 装车
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => returnStagingItem(st.id)}
+                            onClick={() => {
+                              if (
+                                window.confirm(
+                                  `确认将打包单 ${st.packNo}（${st.customerName}）标记为配送拒收退回？将自动生成销售退货单草稿。`
+                                )
+                              ) {
+                                returnStagingItem(st.id);
+                              }
+                            }}
                             className="inline-flex items-center gap-1 rounded-[7px] bg-[#FF9500]/15 px-2 py-1 text-[11.5px] font-semibold text-[#C97000]"
                           >
-                            <RotateCcw className="h-3 w-3" /> 退回
+                            <RotateCcw className="h-3 w-3" /> 配送退回
                           </button>
-                        </>
+                        </div>
                       ) : (
                         <span className="inline-flex items-center gap-1 text-[#8E8E93]">
                           <ArchiveRestore className="h-3.5 w-3.5" />
-                          {st.status === 'shipped' ? `已发车(${st.driver})` : '已退回'}
+                          已退回
                         </span>
                       )}
                     </td>

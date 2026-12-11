@@ -3,6 +3,7 @@ import { getSalesUnpaid, useApp } from '../store/AppContext';
 import type { SalesDocument } from '../types';
 import {
   exportRowsToXlsx,
+  filterCompletedSalesByDate,
   filterValidSalesByDate,
   useSortable,
   type DatePreset,
@@ -34,6 +35,11 @@ export const WholesaleReportsView: React.FC<WholesaleReportsViewProps> = ({
 
   const validDocs = useMemo(
     () => filterValidSalesByDate(salesDocs, startDate, endDate),
+    [salesDocs, startDate, endDate]
+  );
+
+  const completedDocs = useMemo(
+    () => filterCompletedSalesByDate(salesDocs, startDate, endDate),
     [salesDocs, startDate, endDate]
   );
 
@@ -156,7 +162,7 @@ export const WholesaleReportsView: React.FC<WholesaleReportsViewProps> = ({
       }
     >();
 
-    validDocs.forEach((d) => {
+    completedDocs.forEach((d) => {
       const cust = customerMap.get(d.customerId);
       const cur = map.get(d.customerId) ?? {
         customerId: d.customerId,
@@ -188,7 +194,7 @@ export const WholesaleReportsView: React.FC<WholesaleReportsViewProps> = ({
         ...r,
         margin: r.totalAmount > 0 ? Number(((r.totalProfit / r.totalAmount) * 100).toFixed(1)) : 0,
       }));
-  }, [validDocs, customerMap, keyword]);
+  }, [completedDocs, customerMap, keyword]);
 
   const custDocsSort = useSortable(custSummaryRows, 'totalAmount', 'desc');
   const custSummarySort = useSortable(custSummaryRows, 'totalAmount', 'desc');
@@ -207,7 +213,7 @@ export const WholesaleReportsView: React.FC<WholesaleReportsViewProps> = ({
       }
     >();
 
-    validDocs.forEach((d) => {
+    completedDocs.forEach((d) => {
       const level = customerMap.get(d.customerId)?.level ?? '散客';
       const cur = map.get(level) ?? {
         level,
@@ -236,7 +242,7 @@ export const WholesaleReportsView: React.FC<WholesaleReportsViewProps> = ({
       totalProfit: r.totalProfit,
       sharePct: grandTotal > 0 ? Number(((r.totalAmount / grandTotal) * 100).toFixed(1)) : 0,
     }));
-  }, [validDocs, customerMap]);
+  }, [completedDocs, customerMap]);
 
   const custTierSort = useSortable(custTierRows, 'totalAmount', 'desc');
 
@@ -263,7 +269,7 @@ export const WholesaleReportsView: React.FC<WholesaleReportsViewProps> = ({
       }
     >();
 
-    validDocs.forEach((d) => {
+    completedDocs.forEach((d) => {
       const h = d.handler || '未指定';
       const cur = map.get(h) ?? {
         handler: h,
@@ -290,7 +296,7 @@ export const WholesaleReportsView: React.FC<WholesaleReportsViewProps> = ({
         totalProfit: r.totalProfit,
         customersList: Array.from(r.customerNames).join('、'),
       }));
-  }, [validDocs, keyword]);
+  }, [completedDocs, keyword]);
 
   const salespersonSort = useSortable(salespersonRows, 'totalAmount', 'desc');
 

@@ -39,6 +39,19 @@ export function filterValidSalesByDate(
   });
 }
 
+export function filterCompletedSalesByDate(
+  salesDocs: SalesDocument[],
+  startDate: string,
+  endDate: string,
+): SalesDocument[] {
+  return salesDocs.filter((d) => {
+    if (d.status !== 'completed' || d.docType === 'order') return false;
+    if (startDate && d.date < startDate) return false;
+    if (endDate && d.date > endDate) return false;
+    return true;
+  });
+}
+
 export function exportRowsToXlsx(
   sheetName: string,
   filenamePrefix: string,

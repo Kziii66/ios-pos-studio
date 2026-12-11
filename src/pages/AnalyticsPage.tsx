@@ -25,7 +25,7 @@ import { useApp } from '../store/AppContext';
 import {
   exportRowsToXlsx,
   extractCategory,
-  filterValidSalesByDate,
+  filterCompletedSalesByDate,
   useSortable,
   type DatePreset,
 } from '../utils/reportHelper';
@@ -69,14 +69,14 @@ export const AnalyticsPage: React.FC = () => {
   );
 
   const validDateSales = useMemo(
-    () => filterValidSalesByDate(salesDocs, startDate, endDate),
+    () => filterCompletedSalesByDate(salesDocs, startDate, endDate),
     [salesDocs, startDate, endDate]
   );
 
   // Overview KPIs
   const kpi = useMemo(() => {
-    const validSales = salesDocs.filter((d) => d.status !== 'voided');
-    const validPurchases = purchaseDocs.filter((d) => d.status !== 'voided');
+    const validSales = salesDocs.filter((d) => d.status === 'completed' && d.docType !== 'order');
+    const validPurchases = purchaseDocs.filter((d) => d.status === 'completed' && d.docType !== 'order');
     const salesTotal = validSales.reduce(
       (s, d) => s + d.totalAmount * (d.docType === 'return' ? -1 : 1),
       0
@@ -98,7 +98,7 @@ export const AnalyticsPage: React.FC = () => {
     const map = new Map<string, number>();
     suppliers.forEach((s) => map.set(s.name, s.payableBalance));
     purchaseDocs
-      .filter((d) => d.status !== 'voided')
+      .filter((d) => d.status === 'completed' && d.docType !== 'order')
       .forEach((d) => {
         const sign = d.docType === 'return' ? -1 : 1;
         map.set(d.supplierName, (map.get(d.supplierName) ?? 0) + d.totalAmount * sign);
@@ -111,7 +111,7 @@ export const AnalyticsPage: React.FC = () => {
   const topWholesaleItems = useMemo(() => {
     const map = new Map<string, { name: string; cases: number; amount: number }>();
     salesDocs
-      .filter((d) => d.status !== 'voided')
+      .filter((d) => d.status === 'completed' && d.docType !== 'order')
       .forEach((d) => {
         const sign = d.docType === 'return' ? -1 : 1;
         d.items.forEach((i) => {
@@ -200,7 +200,7 @@ export const AnalyticsPage: React.FC = () => {
       profit: 0,
     }));
     salesDocs
-      .filter((d) => d.status !== 'voided' && d.date.startsWith(selectedYear))
+      .filter((d) => d.status === 'completed' && d.docType !== 'order' && d.date.startsWith(selectedYear))
       .forEach((d) => {
         const sign = d.docType === 'return' ? -1 : 1;
         const mIdx = Number(d.date.slice(5, 7)) - 1;

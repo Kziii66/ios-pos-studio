@@ -4,7 +4,7 @@ import { useApp } from '../store/AppContext';
 import {
   exportRowsToXlsx,
   extractCategory,
-  filterValidSalesByDate,
+  filterCompletedSalesByDate,
   useSortable,
   type DatePreset,
 } from '../utils/reportHelper';
@@ -22,7 +22,7 @@ export const InventoryMovementView: React.FC = () => {
   const [keyword, setKeyword] = useState('');
 
   const validDocs = useMemo(
-    () => filterValidSalesByDate(salesDocs, startDate, endDate),
+    () => filterCompletedSalesByDate(salesDocs, startDate, endDate),
     [salesDocs, startDate, endDate]
   );
 
@@ -35,6 +35,7 @@ export const InventoryMovementView: React.FC = () => {
     >();
 
     validDocs.forEach((doc) => {
+      const sign = doc.docType === 'return' ? -1 : 1;
       const seenInDoc = new Set<string>();
       doc.items.forEach((item) => {
         const cur = salesMap.get(item.productId) ?? {
@@ -43,10 +44,10 @@ export const InventoryMovementView: React.FC = () => {
           amount: 0,
           orderCount: 0,
         };
-        cur.cases += item.caseQty;
-        cur.loose += item.caseQty * item.packSize + item.looseQty;
-        cur.amount = Number((cur.amount + item.amount).toFixed(2));
-        if (!seenInDoc.has(item.productId)) {
+        cur.cases += item.caseQty * sign;
+        cur.loose += (item.caseQty * item.packSize + item.looseQty) * sign;
+        cur.amount = Number((cur.amount + item.amount * sign).toFixed(2));
+        if (sign > 0 && !seenInDoc.has(item.productId)) {
           cur.orderCount += 1;
           seenInDoc.add(item.productId);
         }
@@ -115,7 +116,9 @@ export const InventoryMovementView: React.FC = () => {
     }> = [];
 
     validDocs.forEach((doc) => {
+      if (doc.docType === 'return') return;
       doc.items.forEach((item) => {
+        if (item.amount <= 0) return;
         const p = prodMap.get(item.productId);
         if (!p) return;
         if (
@@ -127,9 +130,13 @@ export const InventoryMovementView: React.FC = () => {
           return;
         }
 
+        const rate = Math.min(100, Math.max(0, item.discount)) / 100;
+        const effCasePrice = Number((item.casePrice * rate).toFixed(2));
+        const effLoosePrice = Number((item.loosePrice * rate).toFixed(4));
+
         // Check case sale vs latestCaseCost
-        if (item.caseQty > 0 && p.latestCaseCost > 0 && item.casePrice < p.latestCaseCost) {
-          const unitDiff = Number((item.casePrice - p.latestCaseCost).toFixed(2));
+        if (item.caseQty > 0 && p.latestCaseCost > 0 && effCasePrice < p.latestCaseCost) {
+          const unitDiff = Number((effCasePrice - p.latestCaseCost).toFixed(2));
           const lossAmount = Number((unitDiff * item.caseQty).toFixed(2));
           rows.push({
             id: `${doc.id}-${item.id}-case`,
@@ -140,7 +147,7 @@ export const InventoryMovementView: React.FC = () => {
             name: item.name,
             unitType: `整件 (${item.packSpec})`,
             soldQty: item.caseQty,
-            soldPrice: item.casePrice,
+            soldPrice: effCasePrice,
             latestPurchasePrice: p.latestCaseCost,
             unitDiff,
             lossAmount,
@@ -148,8 +155,8 @@ export const InventoryMovementView: React.FC = () => {
         }
 
         // Check loose sale vs latestLooseCost
-        if (item.looseQty > 0 && p.latestLooseCost > 0 && item.loosePrice < p.latestLooseCost) {
-          const unitDiff = Number((item.loosePrice - p.latestLooseCost).toFixed(2));
+        if (item.looseQty > 0 && p.latestLooseCost > 0 && effLoosePrice < p.latestLooseCost) {
+          const unitDiff = Number((effLoosePrice - p.latestLooseCost).toFixed(2));
           const lossAmount = Number((unitDiff * item.looseQty).toFixed(2));
           rows.push({
             id: `${doc.id}-${item.id}-loose`,
@@ -160,7 +167,7 @@ export const InventoryMovementView: React.FC = () => {
             name: item.name,
             unitType: '散件',
             soldQty: item.looseQty,
-            soldPrice: item.loosePrice,
+            soldPrice: effLoosePrice,
             latestPurchasePrice: p.latestLooseCost,
             unitDiff,
             lossAmount,

@@ -1042,8 +1042,15 @@ export const InventoryPage: React.FC = () => {
           !!pickedProd &&
           ((totalStock < 0 && Math.abs(totalStock) >= packSize) ||
             overdueProductIds.has(pickedProd.id));
-        const canAutoBalance = shortfall < packSize && shortfall <= 5 && !isSuspectedMissingPurchase;
-        const remainAfter = Math.max(0, Number(desiredRemainAfterTransfer) || 0);
+        const remainAfter = Math.max(0, Math.floor(Number(desiredRemainAfterTransfer) || 0));
+        const maxExtraRemain = Math.max(0, Math.min(packSize - 1, 5) - shortfall);
+        const totalAutoAdd = qtyNum + remainAfter - fromBook;
+        const canAutoBalance =
+          shortfall > 0 &&
+          totalAutoAdd > 0 &&
+          totalAutoAdd < packSize &&
+          totalAutoAdd <= 5 &&
+          !isSuspectedMissingPurchase;
 
         return (
           <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-3">
@@ -1171,6 +1178,7 @@ export const InventoryPage: React.FC = () => {
                         <input
                           type="number"
                           min={0}
+                          max={maxExtraRemain}
                           value={desiredRemainAfterTransfer}
                           onChange={(e) => setDesiredRemainAfterTransfer(e.target.value)}
                           className="h-7 w-16 rounded-[7px] border border-black/15 bg-white px-2 text-right tabular-nums font-semibold outline-none"

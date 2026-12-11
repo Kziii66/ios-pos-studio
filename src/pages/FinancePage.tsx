@@ -95,6 +95,7 @@ export const FinancePage: React.FC = () => {
         totalAmount: number;
         paidAmount: number;
         prepaidUsed: number;
+        creditOffsetAmount: number;
         remaining: number;
       }>
     >();
@@ -112,6 +113,7 @@ export const FinancePage: React.FC = () => {
           totalAmount: d.totalAmount,
           paidAmount: d.paidAmount,
           prepaidUsed: usedPrepay,
+          creditOffsetAmount: d.creditOffsetAmount ?? 0,
           remaining,
         });
         map.set(d.supplierId, list);
@@ -128,6 +130,7 @@ export const FinancePage: React.FC = () => {
         date: string;
         totalAmount: number;
         receivedAmount: number;
+        creditOffsetAmount: number;
         remaining: number;
       }>
     >();
@@ -143,6 +146,7 @@ export const FinancePage: React.FC = () => {
           date: d.date,
           totalAmount: d.totalAmount,
           receivedAmount: d.receivedAmount,
+          creditOffsetAmount: d.creditOffsetAmount ?? 0,
           remaining,
         });
         map.set(d.customerId, list);
@@ -214,9 +218,7 @@ export const FinancePage: React.FC = () => {
         linkedDoc.kind === 'purchase'
           ? (() => {
               const doc = purchaseDocs.find((d) => d.id === linkedDoc.id);
-              return doc
-                ? doc ? getPurchaseUnpaid(doc) : amt
-                : amt;
+              return doc ? getPurchaseUnpaid(doc) : amt;
             })()
           : (() => {
               const doc = salesDocs.find((d) => d.id === linkedDoc.id);
@@ -252,6 +254,23 @@ export const FinancePage: React.FC = () => {
             `本次收款金额 ¥${amt.toFixed(2)} 大于当前应收欠款 ¥${curDebt.toFixed(2)}，超额部分将记为客户预收/多收，确定继续？`
           )
         ) {
+          return;
+        }
+      } else if (formType === 'supplier_refund') {
+        const sup = suppliers.find((s) => s.id === partnerId);
+        const limit =
+          refundSource === 'prepaid'
+            ? sup?.prepaidBalance ?? 0
+            : Math.abs(Math.min(0, sup?.payableBalance ?? 0));
+        if (amt > limit + 0.009) {
+          showToast(`退款金额不能超过可退余额 ¥${limit.toFixed(2)}`, 'warning');
+          return;
+        }
+      } else if (formType === 'customer_refund') {
+        const cus = customers.find((c) => c.id === partnerId);
+        const limit = Math.abs(Math.min(0, cus?.receivableBalance ?? 0));
+        if (amt > limit + 0.009) {
+          showToast(`退还金额不能超过多收余额 ¥${limit.toFixed(2)}`, 'warning');
           return;
         }
       }
@@ -472,6 +491,7 @@ export const FinancePage: React.FC = () => {
                                   <th className="px-3 py-2 text-right">单据总额</th>
                                   <th className="px-3 py-2 text-right">已付</th>
                                   <th className="px-3 py-2 text-right">预付抵扣</th>
+                                  <th className="px-3 py-2 text-right">余款冲抵</th>
                                   <th className="px-3 py-2 text-right">剩余赊账</th>
                                   <th className="px-3 py-2 text-right">单据核销</th>
                                 </tr>
@@ -493,6 +513,9 @@ export const FinancePage: React.FC = () => {
                                     </td>
                                     <td className="px-3 py-2 text-right tabular-nums text-[#5856D6]">
                                       ¥{b.prepaidUsed.toFixed(2)}
+                                    </td>
+                                    <td className="px-3 py-2 text-right tabular-nums text-[#007AFF]">
+                                      ¥{b.creditOffsetAmount.toFixed(2)}
                                     </td>
                                     <td className="px-3 py-2 text-right tabular-nums font-bold text-[#FF3B30]">
                                       ¥{b.remaining.toFixed(2)}
@@ -648,6 +671,7 @@ export const FinancePage: React.FC = () => {
                                   <th className="px-3 py-2">日期</th>
                                   <th className="px-3 py-2 text-right">单据总额</th>
                                   <th className="px-3 py-2 text-right">已收</th>
+                                  <th className="px-3 py-2 text-right">余款冲抵</th>
                                   <th className="px-3 py-2 text-right">剩余赊账</th>
                                   <th className="px-3 py-2 text-right">单据核销</th>
                                 </tr>
@@ -666,6 +690,9 @@ export const FinancePage: React.FC = () => {
                                     </td>
                                     <td className="px-3 py-2 text-right tabular-nums text-[#34C759]">
                                       ¥{b.receivedAmount.toFixed(2)}
+                                    </td>
+                                    <td className="px-3 py-2 text-right tabular-nums text-[#007AFF]">
+                                      ¥{b.creditOffsetAmount.toFixed(2)}
                                     </td>
                                     <td className="px-3 py-2 text-right tabular-nums font-bold text-[#FF9500]">
                                       ¥{b.remaining.toFixed(2)}
